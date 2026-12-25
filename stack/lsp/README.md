@@ -50,8 +50,10 @@ function, impl, trait or type that declares it. Completion offers these paramete
 inside that item.
 
 Go to definition and hover follow `use a::B as C` from `C` to `B`, including
-in grouped imports. For `use a::inner as named`, `named::read` looks for
-`read` in the file that declares `inner`. An import with `as _` binds no name.
+in nested groups and blocks. For `use a::inner as named`, `named::read`
+looks for `read` in the imported module. An imported type can have an
+`impl` elsewhere in the crate, even under a different alias. An import
+with `as _` binds no name.
 
 ## Rename
 

@@ -57,6 +57,8 @@ pub struct Bind {
 /// An `impl` with braces.
 #[derive(Debug)]
 pub struct Impl {
+    /// The last name of the type, if it has one.
+    pub ty: Option<usize>,
     /// Its text before the braces.
     pub head: Range<usize>,
     pub whole: Range<usize>,
@@ -114,7 +116,7 @@ impl Source {
             attributes: Vec::new(),
         };
         reader.items(0, lexed.tokens.len(), None, 0);
-        reader.variables();
+        reader.bindings();
         let Reader { decls, owners, binds, impls, imports, aliases, attributes, .. } = reader;
         let places = |tokens: (usize, &usize)| lexed.tokens[tokens.0].start..lexed.tokens[*tokens.1].end;
         let clauses = clauses.iter().enumerate().filter(|(from, to)| from < to).map(places).collect();
@@ -140,7 +142,28 @@ impl Source {
                 && !self.decls.iter().any(|d| d.what == What::Mod && d.whole.contains(&self.tokens[token].start)
                     && !d.whole.contains(&self.tokens[*local].start))
         });
-        visible.min_by_key(|(_, scope)| scope.len()).map(|(local, _)| *local)
+        let (local, scope) = visible.min_by_key(|(_, scope)| scope.len())?;
+        if token == *local {
+            return Some(*local);
+        }
+        // A nearer item can hide the import. In the same block a function
+        // and a type can share a name: only the call names the function.
+        for item in self.decls.iter().filter(|d| !d.member && d.name == name && d.what != What::Macro) {
+            let at = self.tokens.partition_point(|t| t.start < item.at.start);
+            let open = self.opening(at);
+            let from = open.map_or(0, |o| o + 1);
+            if from < scope.start || token < from || open.is_some_and(|o| self.pairs[o] <= token) {
+                continue;
+            }
+            if matches!(item.what, What::Fn | What::Const | What::Static) {
+                if self.is(token + 1, "(") {
+                    return None;
+                }
+            } else if from > scope.start {
+                return None;
+            }
+        }
+        Some(*local)
     }
 
     pub fn in_attribute(&self, offset: usize) -> bool {
@@ -414,15 +437,13 @@ impl<'a> Reader<'a> {
         if depth > MAX_DEPTH {
             return;
         }
-        let scope = at..end;
         while at < end {
-            at = self.item(at, &scope, owner, depth).max(at + 1);
+            at = self.item(at, end, owner, depth).max(at + 1);
         }
     }
 
     /// Reads one item, and gives the token after it.
-    fn item(&mut self, first: usize, scope: &Range<usize>, owner: Owner, depth: usize) -> usize {
-        let end = scope.end;
+    fn item(&mut self, first: usize, end: usize, owner: Owner, depth: usize) -> usize {
         let start = self.attributes(first, end);
         let mut at = start;
         if self.word(at) == Some("pub") {
@@ -461,18 +482,7 @@ impl<'a> Reader<'a> {
                 self.declare(What::Macro, [first, start, name + 1, name + 2, end], None);
                 return end;
             }
-            Some("use") => {
-                let stop = self.find(name, end, &[";"]);
-                self.imports.push(self.start(at)..self.start(stop));
-                for local in name + 2..stop {
-                    if self.word(local - 1) == Some("as") && self.word(local - 2).is_some()
-                        && self.word(local).is_some_and(|s| s != "_")
-                    {
-                        self.aliases.push((local, scope.clone()));
-                    }
-                }
-                return stop + 1;
-            }
+            Some("use") => return self.find(name, end, &[";"]) + 1,
             Some("impl") => return self.implementation([first, start, name], end, depth),
             // The items of `extern "C" { }`.
             _ if at > start && self.is(at, "{") => {
@@ -549,15 +559,17 @@ impl<'a> Reader<'a> {
                     Some("for") => (of, is_of_trait) = (None, true),
                     Some("where") => break,
                     Some("dyn" | "mut" | "const") | None => {}
-                    name => of = name,
+                    Some(_) => of = Some(i),
                 }
             }
         }
         self.impls.push(Impl {
+            ty: of,
             head: self.start(start)..self.end(open - 1),
             whole: self.start(first)..self.end(close),
             is_of_trait,
         });
+        let of = of.and_then(|i| self.word(i));
         if let Some(of) = of {
             self.owners.push((of.to_owned(), self.start(open)..self.start(close)));
         }
@@ -606,8 +618,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Finds every variable of the file, in one pass over its tokens.
-    fn variables(&mut self) {
+    /// Finds variables and imports, including in blocks skipped by items.
+    fn bindings(&mut self) {
         let mut open: Vec<usize> = Vec::new();
         let mut next = 0;
         while next < self.tokens.len() {
@@ -622,6 +634,19 @@ impl<'a> Reader<'a> {
             }
             let block = open.last().map_or(self.tokens.len(), |&o| self.pairs[o]);
             match self.word(at) {
+                Some("use") if !self.is(at + 1, "<") => {
+                    let stop = self.find(at + 1, block, &[";"]);
+                    self.imports.push(self.start(at)..self.start(stop));
+                    let scope = open.last().map_or(0, |&o| o + 1)..block;
+                    for local in at + 3..stop {
+                        if self.word(local - 1) == Some("as") && self.word(local - 2).is_some()
+                            && self.word(local).is_some_and(|s| s != "_")
+                        {
+                            self.aliases.push((local, scope.clone()));
+                        }
+                    }
+                    next = stop + 1;
+                }
                 Some("let") => self.let_binding(at, block),
                 Some("for") => {
                     let stop = self.find(at + 1, block, &["{", ";"]);

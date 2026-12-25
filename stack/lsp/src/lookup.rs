@@ -74,16 +74,19 @@ fn reach(source: &Source, token: usize) -> Reach {
     Reach::Plain
 }
 
+/// The preceding name in a path, also across the braces of a use item.
+fn prefix(source: &Source, token: usize) -> Option<usize> {
+    if token >= 3 && source.is(token - 2, "::") && source.word(token - 3).is_some() {
+        return Some(token - 3);
+    }
+    let open = source.opening(token).filter(|&o| starts_group(source, o))?;
+    Some(open - 3)
+}
+
 /// `a` of `a::b::name`, unless the file declares that itself.
 pub fn first_of_path(source: &Source, mut token: usize) -> Option<&str> {
-    loop {
-        if token >= 3 && source.is(token - 2, "::") && source.word(token - 3).is_some() {
-            token -= 3;
-        } else if let Some(open) = source.opening(token).filter(|&o| starts_group(source, o)) {
-            token = open;
-        } else {
-            break;
-        }
+    while let Some(before) = prefix(source, token) {
+        token = before;
     }
     source.word(token).filter(|first| !source.decls.iter().any(|d| d.what == What::Mod && d.name == *first))
 }
@@ -222,12 +225,19 @@ pub struct Declared {
 
 /// Every declaration of a name in some files.
 pub fn declared(workspace: &mut Workspace, files: Vec<PathBuf>, name: &str) -> Vec<Declared> {
+    declared_in(workspace, files, name, &[])
+}
+
+fn declared_in(workspace: &mut Workspace, files: Vec<PathBuf>, name: &str, modules: &[&str]) -> Vec<Declared> {
     let mut all = Vec::new();
     for file in files {
         let Some(source) = workspace.source(&file) else {
             continue;
         };
         for decl in source.decls.iter().filter(|d| d.name == name) {
+            if modules.len() > 1 && !in_modules(&source, &file, decl.at.start, modules) {
+                continue;
+            }
             let found = shown(workspace, &file, &source, decl);
             all.push(Declared { found, file: file.clone(), decl: (decl.owner.clone(), decl.what, decl.member) });
         }
@@ -270,21 +280,9 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
             let code = line.trim().to_owned();
             return vec![Found { path: path.to_owned(), at: bind.at.clone(), code, docs: String::new() }];
         }
-        Some(Named::Alias(local)) => {
-            let at = original(&source, local);
-            let reach = in_group(&source, at).unwrap_or_else(|| reach(&source, at));
-            (source.word(at).unwrap_or(""), Key { reach, is_macro: false })
-        }
+        Some(Named::Alias(local)) => return imported(workspace, path, &source, original(&source, local)),
         Some(Named::ThroughAlias(local)) => {
-            // Look up the import itself first. A namesake in another file
-            // must not supply a member, even when the import was not found.
-            let targets = definitions(workspace, path, source.tokens[local].start);
-            let files = targets.into_iter().map(|t| t.path).collect();
-            let owner = source.word(original(&source, local)).unwrap_or("");
-            let key = Key { reach: Reach::Path(owner.to_owned()), is_macro: false };
-            let mut found = choose(&declared(workspace, files, name), path, &key);
-            found.truncate(MAX_FOUND);
-            return found;
+            return through_import(workspace, path, &source, original(&source, local), name);
         }
         Some(Named::Other(key)) => (name, key),
     };
@@ -298,6 +296,97 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
         }
     }
     Vec::new()
+}
+
+/// The immediate owner alone cannot distinguish `a::{nested::{T}}` from
+/// `b::{nested::{T}}`. Check the enclosing modules from the inside out.
+fn in_modules(source: &Source, file: &Path, at: usize, modules: &[&str]) -> bool {
+    let inside = source.decls.iter().rev().filter(|d| d.what == What::Mod && d.whole.contains(&at) && d.at.start != at);
+    let folder = if file.file_stem().is_some_and(|s| s == "mod") { file.parent().unwrap_or(file) } else { file };
+    let outside = folder.ancestors().skip(1).filter_map(|p| p.file_name()?.to_str());
+    let mut names = inside.map(|d| d.name.as_str()).chain(module_name(file)).chain(outside);
+    modules.iter().all(|&m| names.next() == Some(m))
+}
+
+/// Resolve the path before `as`, also used to identify the type of an impl.
+fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) -> Vec<Found> {
+    let reach = in_group(source, at).unwrap_or_else(|| reach(source, at));
+    let key = Key { reach, is_macro: false };
+    let mut modules = Vec::new();
+    let mut part = at;
+    while let Some(before) = prefix(source, part) {
+        match source.word(before) {
+            None | Some("crate" | "self" | "super") => break,
+            Some(word) => modules.push(word),
+        }
+        part = before;
+    }
+    // An inline module owns its contents even if a file of that name remains on disk.
+    let inline = modules.len() == 1 && source.decls.iter().any(|d| {
+        d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0]
+    });
+    for near in [true, false] {
+        let files = if inline { vec![path.to_owned()] } else if near { workspace.crate_of(path) } else { workspace.files() };
+        let items = declared_in(workspace, files, source.word(at).unwrap_or(""), &modules);
+        let mut targets = choose(&items, path, &key);
+        if inline || !targets.is_empty() {
+            targets.truncate(MAX_FOUND);
+            return targets;
+        }
+    }
+    Vec::new()
+}
+
+/// Modules keep their members in one place. An impl can be elsewhere in
+/// the crate and can itself spell the type with an import alias.
+fn through_import(workspace: &mut Workspace, path: &Path, source: &Source, at: usize, name: &str) -> Vec<Found> {
+    let targets = imported(workspace, path, source, at);
+    let mut found = Vec::new();
+    for target in &targets {
+        let Some(file) = workspace.source(&target.path) else { continue };
+        let item = file.decls.iter().find(|d| d.at == target.at);
+        if target.at.is_empty() || item.is_some_and(|d| d.what == What::Mod) {
+            for d in file.decls.iter().filter(|d| d.name == name && !d.member && d.what != What::Macro) {
+                if d.owner.as_deref() == item.map(|m| m.name.as_str()) && item.is_none_or(|m| m.whole.contains(&d.at.start)) {
+                    found.push(shown(workspace, &target.path, &file, d));
+                }
+            }
+        } else if let Some(ty) = item.filter(|d| matches!(d.what, What::Struct | What::Enum | What::Union | What::Trait | What::Type)) {
+            let files = workspace.crate_of(&target.path);
+            for d in declared(workspace, files, name) {
+                if member_of(workspace, &d, target, ty) && !found.contains(&d.found) {
+                    found.push(d.found);
+                }
+            }
+        }
+    }
+    found.truncate(MAX_FOUND);
+    found
+}
+
+/// Variants and trait items are in the declaration itself. For an impl,
+/// look up its type where the impl is written, not at the call.
+fn member_of(workspace: &mut Workspace, d: &Declared, target: &Found, ty: &Decl) -> bool {
+    let (owner, what, member) = &d.decl;
+    if !member || matches!(what, What::Field | What::Macro) {
+        return false;
+    }
+    let Some(source) = workspace.source(&d.file) else { return false };
+    let Some(block) = source.impls.iter().find(|i| i.whole.contains(&d.found.at.start)) else {
+        return d.file == target.path && ty.whole.contains(&d.found.at.start);
+    };
+    let Some(at) = block.ty else { return false };
+    let qualified = at >= 2 && source.is(at - 2, "::");
+    if !qualified && let Some(local) = source.alias(at) {
+        return imported(workspace, &d.file, &source, original(&source, local)).contains(target);
+    }
+    if owner.as_ref() != Some(&ty.name) {
+        return false;
+    }
+    if !qualified && d.file == target.path {
+        return source.owner_at(block.head.start) == ty.owner.as_deref();
+    }
+    imported(workspace, &d.file, &source, at).contains(target)
 }
 
 /// The name itself, or the type's for `Self`.

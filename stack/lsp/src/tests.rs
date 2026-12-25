@@ -457,6 +457,92 @@ fn an_import_alias_stays_in_its_scope() {
 }
 
 #[test]
+fn a_local_rename_cannot_change_an_imported_type() {
+    let part = "mod a { pub struct B {} }";
+    for (outer, inner) in [("", "use a::B as c;"), ("use a::B as c;", "")] {
+        let text = format!("{part} {outer} fn f(<|>c: u8) {{ {inner} let _: Option<c>; let _ = c; }}");
+        assert!(renamed(&[("lib.rt", &text)], "n").is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_function_can_have_the_name_of_an_imported_type() {
+    let head = "mod a { pub struct B {} }\nuse a::B as C;\nfn C() {}";
+    assert_eq!(line_of(&format!("{head}\nfn f(_: &C) {{ <|>C(); }}")), 3);
+    let text = format!("{head}\nfn f(_: &<|>C) {{ C(); }}");
+    assert_eq!(line_of(&text), 1);
+    assert_eq!(used(&[("lib.rt", &text)]), ["lib.rt:2!", "lib.rt:4"]);
+    // Replacing an external module with an inline one can leave its old file on disk.
+    let places = found(&[("lib.rt", &text), ("a.rt", "pub struct B;")]);
+    let [one] = places.as_slice() else { panic!("{places:?}") };
+    assert!(one.path.ends_with("lib.rt"));
+}
+
+#[test]
+fn a_local_item_hides_an_outer_import_only_in_its_block() {
+    let head = "mod a { pub struct B; }\nuse a::B as C;";
+    assert_eq!(line_of(&format!("{head}\nfn f() {{ struct C; let _: <|>C; }}")), 3);
+    let text = format!("{head}\nfn f() {{ struct C; let _: C; }}\nfn g(_: &<|>C) {{}}");
+    assert_eq!(line_of(&text), 1);
+    assert_eq!(used(&[("lib.rt", &text)]), ["lib.rt:2!", "lib.rt:4"]);
+}
+
+#[test]
+fn an_import_keeps_the_path_outside_each_group() {
+    let part = "pub mod nested { pub struct Thing; }";
+    for import in ["a::{nested::{Thing as T}}", "a::nested::{Thing as T}", "a::{nested::Thing as T}"] {
+        let text = format!("mod a; mod other; use {import}; fn f(_: &<|>T) {{}}");
+        let places = found(&[("lib.rt", &text), ("a.rt", part), ("other.rt", part)]);
+        let [one] = places.as_slice() else { panic!("{text}: {places:?}") };
+        assert!(one.path.ends_with("a.rt"));
+    }
+    let text = "mod a { pub mod nested { pub struct Thing; } }\nmod b { pub mod nested { pub struct Thing; } }
+        use a::{nested::{Thing as T}}; fn f(_: &<|>T) {}";
+    assert_eq!(line_of(text), 1);
+    let text = "mod a; mod b; use a::{nested::{Thing as T}}; fn f(_: &<|>T) {}";
+    let parts = [("lib.rt", text), ("a/nested.rt", "pub struct Thing;"), ("b/nested.rt", "pub struct Thing;")];
+    let places = found(&parts);
+    let [one] = places.as_slice() else { panic!("{places:?}") };
+    assert!(one.path.ends_with("a/nested.rt"));
+}
+
+#[test]
+fn an_imported_type_can_have_an_impl_in_another_file() {
+    let text = "mod a; mod b; use a::P as P; impl P { fn extra() {} } fn f() { P::<|>extra(); }";
+    let other = "pub struct P; impl P { pub fn extra() {} }";
+    let places = found(&[("lib.rt", text), ("a.rt", "pub struct P;"), ("b.rt", other)]);
+    let [one] = places.as_slice() else { panic!("{places:?}") };
+    assert!(one.path.ends_with("lib.rt"));
+}
+
+#[test]
+fn an_impl_can_name_the_type_by_its_import_alias() {
+    let head = "mod a { pub struct P; impl P { pub fn orig() {} } }\nuse a::P as Q;\nimpl Q { fn make() {} }";
+    assert_eq!(line_of(&format!("{head}\nfn f() {{ Q::<|>make(); }}")), 3);
+    assert_eq!(line_of(&format!("{head}\nfn f() {{ Q::<|>orig(); }}")), 1);
+    let text = "mod a; mod b; use a::P as Q; fn f() { Q::<|>make(); }";
+    let other = "use crate::a::P as R; impl R { pub fn make() {} }";
+    let places = found(&[("lib.rt", text), ("a.rt", "pub struct P;"), ("b.rt", other)]);
+    let [one] = places.as_slice() else { panic!("{places:?}") };
+    assert!(one.path.ends_with("b.rt"));
+}
+
+#[test]
+fn a_nested_block_has_imports_of_its_own() {
+    let head = "mod x { pub struct Foo; }\nmod a { pub struct B; }\nuse x::Foo as C;";
+    for block in ["if c", "loop", "let x ="] {
+        for (code, line) in [
+            ("{ use a::B as <|>C; };", 2),
+            ("{ use a::B as C; let _: <|>C; };", 2),
+            ("{ use a::B as C; }; let _: <|>C;", 1),
+        ] {
+            let text = format!("{head}\nfn f(c: bool) {{ {block} {code} }}");
+            assert_eq!(line_of(&text), line, "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_crate_comes_before_the_rest_of_the_workspace() {
     let files = [
         ("a/src/lib.rt", "mod part;\nfn f() { part::<|>go(); }"),

@@ -210,6 +210,10 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
         }
         match named(source, token) {
             Some(Named::Variable(of)) if of == bind => {
+                // A value and an imported type can have the same name.
+                if source.alias(token).is_some() {
+                    return refuse(workspace, at, OTHER_NAME);
+                }
                 if is_shorthand(source, token) {
                     return refuse(workspace, at, FIELD_TOO);
                 }
@@ -218,7 +222,7 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
                 }
                 edits.push(at..source.tokens[token].end);
             }
-            None => return refuse(workspace, at, OTHER_NAME),
+            None | Some(Named::Alias(_)) => return refuse(workspace, at, OTHER_NAME),
             Some(Named::Other(key)) if key.reach == Reach::Plain && !key.is_macro && !source.is(token + 1, "::") && !source.in_attribute(at) => {
                 if definitions(workspace, path, at).is_empty() {
                     return refuse(workspace, at, "it is not clear what it means");
