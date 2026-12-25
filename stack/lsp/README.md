@@ -56,8 +56,14 @@ the span of the call, then the file, start and end of the method's name.
 The server skips unknown kinds and ignores reports larger than 4 MiB.
 
 After a successful check, the server uses these answers to choose among
-the declarations it found itself. An edit discards them. This covers
-ordinary calls to methods in the same crate. If a function calls a macro,
+the declarations it found itself. An edit in the editor discards them.
+Before using an answer, the server also compares the names and file
+metadata of closed source files in the crate with those at the start of
+the check. If they changed, it gives the usual candidates and schedules
+another check. If the crate could not be searched in full or has links
+to sources or folders, it keeps the usual candidates.
+
+This covers ordinary calls to methods in the same crate. If a function calls a macro,
 the compiler reports no method targets for that function, even for calls
 outside the expansion. Those calls, calls through traits and calls with
 explicit type arguments can still give several answers. References and

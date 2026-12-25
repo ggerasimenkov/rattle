@@ -219,7 +219,7 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
 
 /// Narrow a method lookup only to a declaration that the workspace already found.
 pub fn with_calls(
-    workspace: &mut Workspace, path: &Path, offset: usize, calls: Option<&crate::check::Calls>,
+    workspace: &mut Workspace, path: &Path, offset: usize, check: Option<&mut crate::check::Check>,
 ) -> Vec<Found> {
     let Some(source) = workspace.source(path) else {
         return Vec::new();
@@ -239,7 +239,7 @@ pub fn with_calls(
         Some(Named::Other(key)) => key,
     };
     let name = own_name(&source, token, name);
-    let target = calls.and_then(|calls| calls.get(&source.call_end(token)?)?.as_ref());
+    let target = check.and_then(|check| check.method(workspace, path, source.call_end(token)?));
     for is_near in [true, false] {
         let files = if is_near { workspace.crate_of(path) } else { workspace.files() };
         let mut found = choose(&declared(workspace, files, name), path, &key);

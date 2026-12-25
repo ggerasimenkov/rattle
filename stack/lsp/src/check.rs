@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::shadow::Shadow;
+use crate::workspace::{Snapshot, Workspace, is_source};
 
 /// How long nothing has to change before a check starts.
 pub const PAUSE: Duration = Duration::from_millis(300);
@@ -21,7 +22,7 @@ const MAX_REPORT: u64 = 4 << 20;
 
 /// The byte after ')' distinguishes even nested calls on the same receiver.
 /// Two different answers for one site leave it undecided.
-pub type Calls = HashMap<usize, Option<Method>>;
+type Calls = HashMap<usize, Option<Method>>;
 
 #[derive(PartialEq)]
 pub struct Method {
@@ -32,7 +33,8 @@ pub struct Method {
 
 pub struct Check {
     command: Vec<String>,
-    pub calls: HashMap<PathBuf, Calls>,
+    calls: HashMap<PathBuf, Calls>,
+    snapshots: HashMap<PathBuf, Option<Snapshot>>,
     /// When the last change was, if no check has started since.
     changed: Option<Instant>,
     running: Option<Running>,
@@ -64,7 +66,7 @@ pub struct Ended {
 
 impl Check {
     pub fn new(command: Vec<String>) -> Check {
-        Check { command, calls: HashMap::new(), changed: None, running: None }
+        Check { command, calls: HashMap::new(), snapshots: HashMap::new(), changed: None, running: None }
     }
 
     /// Asks for a check, and stops the one that runs, since its text is old.
@@ -81,12 +83,36 @@ impl Check {
     }
 
     /// Starts a check when it is time.
-    pub fn start(&mut self, now: Instant, root: &Path, texts: impl FnOnce() -> HashMap<PathBuf, String>) -> io::Result<()> {
+    pub fn start(&mut self, now: Instant, workspace: &Workspace, texts: impl FnOnce() -> HashMap<PathBuf, String>) -> io::Result<()> {
         if self.changed.is_some_and(|at| now.duration_since(at) >= PAUSE) {
             self.changed = None;
-            self.running = Some(run(&self.command, root, &texts())?);
+            // Closed files are linked into the shadow. They can change even
+            // while the command runs, so take their stamps before starting it.
+            self.snapshots.clear();
+            if self.command.iter().any(|word| word == "{analysis}") {
+                for path in workspace.open.keys() {
+                    if is_source(path) && path.starts_with(&workspace.root) && workspace.holds(path) {
+                        let folder = workspace.crate_folder(path);
+                        self.snapshots.entry(folder.clone()).or_insert_with(|| workspace.snapshot(&folder));
+                    }
+                }
+            }
+            self.running = Some(run(&self.command, &workspace.root, &texts())?);
         }
         Ok(())
+    }
+
+    /// An edit on disk alone sends no notification. Check for one only
+    /// when there is a method answer we could use.
+    pub fn method(&mut self, workspace: &mut Workspace, path: &Path, end: usize) -> Option<&Method> {
+        self.calls.get(path)?.get(&end)?.as_ref()?;
+        let folder = workspace.crate_folder(path);
+        let checked = self.snapshots.get(&folder)?.as_ref()?;
+        if !workspace.unchanged(&folder, checked) {
+            self.change(Instant::now());
+            return None;
+        }
+        self.calls.get(path)?.get(&end)?.as_ref()
     }
 
     /// The check that ended, once.

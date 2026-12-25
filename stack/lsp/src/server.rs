@@ -216,8 +216,7 @@ impl Server {
         let texts = || -> HashMap<PathBuf, String> {
             open.iter().map(|(path, open)| (path.clone(), open.source.text.clone())).collect()
         };
-        let root = &self.workspace.root;
-        let ended = self.check.start(now, root, texts).and_then(|()| self.check.end(root));
+        let ended = self.check.start(now, &self.workspace, texts).and_then(|()| self.check.end(&self.workspace.root));
         match ended {
             Ok(None) => Vec::new(),
             Ok(Some(ended)) => self.publish(&ended),
@@ -327,7 +326,7 @@ impl Server {
 
     fn found(&mut self, asked: &Value) -> Option<Vec<Found>> {
         let (path, offset) = self.place(asked)?;
-        let found = lookup::with_calls(&mut self.workspace, &path, offset, self.check.calls.get(&path));
+        let found = lookup::with_calls(&mut self.workspace, &path, offset, Some(&mut self.check));
         (!found.is_empty()).then_some(found)
     }
 
