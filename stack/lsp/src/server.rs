@@ -54,6 +54,8 @@ pub struct Server {
     check: Check,
     /// The files whose problems the editor shows now.
     shown: HashSet<String>,
+    /// Only search a folder chosen by the editor.
+    has_root: bool,
     /// Whether the editor can show symbols inside one another.
     has_tree: bool,
     /// Whether it can take changes for one version of a file.
@@ -101,7 +103,10 @@ impl Server {
     /// `check` is the command that finds errors, or empty for none.
     pub fn new(check: Vec<String>) -> Server {
         let (workspace, check) = (Workspace::default(), Check::new(check));
-        Server { state: State::New, workspace, check, shown: HashSet::new(), has_tree: false, has_versions: false, plain_hover: false }
+        Server {
+            state: State::New, workspace, check, shown: HashSet::new(),
+            has_root: false, has_tree: false, has_versions: false, plain_hover: false,
+        }
     }
 
     /// Answers one message.
@@ -129,7 +134,9 @@ impl Server {
     fn request(&mut self, method: &str, asked: &Value) -> Result<Value, (i32, String)> {
         match (&self.state, method) {
             (State::New, "initialize") => {
-                self.workspace.root = root(asked);
+                let folder = root(asked);
+                self.has_root = folder.is_some();
+                self.workspace.root = folder.unwrap_or_else(|| plain(&std::env::current_dir().unwrap_or_default()));
                 let capability = |path: [&str; 3]| {
                     path.iter().try_fold(asked.get("capabilities")?, |value, name| value.get(name))
                 };
@@ -155,6 +162,7 @@ impl Server {
             (State::Ready, "textDocument/completion") => Ok(self.completion(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/references") => Ok(self.references(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/documentSymbol") => Ok(self.symbols(asked).unwrap_or(Value::Null)),
+            (State::Ready, "workspace/symbol") => Ok(self.workspace_symbols(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/prepareRename") => self.rename(asked, false),
             (State::Ready, "textDocument/rename") => self.rename(asked, true),
             (State::Ready, _) => Err((UNKNOWN_METHOD, format!("`{method}` is not supported"))),
@@ -363,8 +371,47 @@ impl Server {
             return Some(Value::Array(tree.iter().map(|s| nested(&source, s)).collect()));
         }
         let mut list = Vec::new();
-        flat(&source, &self.uri(&path)?, &tree, None, &mut list);
+        let uri = self.uri(&path)?;
+        visit(&tree, None, &mut |symbol, around| {
+            list.push(flat(&uri, symbol, around, range_of(&source, &symbol.whole)));
+        });
         Some(Value::Array(list))
+    }
+
+    fn workspace_symbols(&mut self, asked: &Value) -> Option<Value> {
+        let query = asked.get("query")?.as_str()?;
+        let mut exact = Vec::new();
+        if !self.has_root {
+            return Some(Value::Array(exact));
+        }
+        let mut other = Vec::new();
+        let query: String = query.chars().flat_map(char::to_lowercase).collect();
+        for path in self.workspace.symbol_files() {
+            let Some(uri) = self.uri(&path) else { continue };
+            let Some(tree) = self.workspace.outline(&path) else { continue };
+            visit(&tree, None, &mut |symbol, around| {
+                // Keep looking for exact names after looser matches have filled the list.
+                let letters = || symbol.name.chars().flat_map(char::to_lowercase);
+                let list = if query.is_empty() || letters().eq(query.chars()) {
+                    &mut exact
+                } else {
+                    // The editor scores the names whose letters occur in order.
+                    let mut rest = letters();
+                    if other.len() == lookup::MAX_OFFERED || !query.chars().all(|c| rest.any(|letter| letter == c)) {
+                        return;
+                    }
+                    &mut other
+                };
+                if list.len() < lookup::MAX_OFFERED {
+                    list.push(flat(&uri, symbol, around, range(symbol.at.start, symbol.at.end)));
+                }
+            });
+            if exact.len() == lookup::MAX_OFFERED {
+                break;
+            }
+        }
+        exact.extend(other.into_iter().take(lookup::MAX_OFFERED - exact.len()));
+        Some(Value::Array(exact))
     }
 
     /// The changes of a rename, or only whether there can be one.
@@ -451,17 +498,14 @@ impl Server {
     }
 }
 
-/// The workspace's folder from the `initialize` request, or else the current one.
-fn root(asked: &Value) -> PathBuf {
+/// The workspace's folder from the `initialize` request.
+fn root(asked: &Value) -> Option<PathBuf> {
     let folder = match asked.get("workspaceFolders") {
         Some(Value::Array(folders)) => folders.first().and_then(|f| f.get("uri")),
         _ => None,
     };
     let uri = folder.or(asked.get("rootUri")).and_then(Value::as_str);
-    match uri.and_then(path_of) {
-        Some(path) => path,
-        None => plain(&std::env::current_dir().unwrap_or_default()),
-    }
+    uri.and_then(path_of)
 }
 
 fn abilities() -> Value {
@@ -473,6 +517,7 @@ fn abilities() -> Value {
         ("definitionProvider", Value::Bool(true)),
         ("referencesProvider", Value::Bool(true)),
         ("documentSymbolProvider", Value::Bool(true)),
+        ("workspaceSymbolProvider", Value::Bool(true)),
         ("renameProvider", object([("prepareProvider", Value::Bool(true))])),
         ("completionProvider", object([("triggerCharacters", triggers)])),
     ]);
@@ -514,24 +559,29 @@ fn nested(source: &Source, symbol: &Symbol) -> Value {
         ("name", string(&symbol.name)),
         ("kind", number(symbol_kind(symbol))),
         ("range", range_of(source, &symbol.whole)),
-        ("selectionRange", range_of(source, &symbol.at)),
+        ("selectionRange", range(symbol.at.start, symbol.at.end)),
         ("children", Value::Array(symbol.inside.iter().map(|s| nested(source, s)).collect())),
     ])
 }
 
-/// For an editor that knows no tree: each symbol with the name of the one around it.
-fn flat(source: &Source, uri: &str, symbols: &[Symbol], around: Option<&str>, list: &mut Vec<Value>) {
+/// Visit children even when the name of their parent does not match.
+fn visit(symbols: &[Symbol], around: Option<&str>, see: &mut impl FnMut(&Symbol, Option<&str>)) {
     for symbol in symbols {
-        let location = object([("uri", string(uri)), ("range", range_of(source, &symbol.whole))]);
-        let mut entries = vec![
-            ("name", string(&symbol.name)),
-            ("kind", number(symbol_kind(symbol))),
-            ("location", location),
-        ];
-        entries.extend(around.map(|name| ("containerName", string(name))));
-        list.push(object(entries));
-        flat(source, uri, &symbol.inside, Some(&symbol.name), list);
+        see(symbol, around);
+        visit(&symbol.inside, Some(&symbol.name), see);
     }
+}
+
+/// A document lists whole declarations. A workspace search jumps to their names.
+fn flat(uri: &str, symbol: &Symbol, around: Option<&str>, place: Value) -> Value {
+    let location = object([("uri", string(uri)), ("range", place)]);
+    let mut entries = vec![
+        ("name", string(&symbol.name)),
+        ("kind", number(symbol_kind(symbol))),
+        ("location", location),
+    ];
+    entries.extend(around.map(|name| ("containerName", string(name))));
+    object(entries)
 }
 
 /// Backticks that do not occur in the code, as many as it takes.

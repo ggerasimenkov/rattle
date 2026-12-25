@@ -691,6 +691,65 @@ fn hover_uses_the_first_supported_format() {
 }
 
 #[test]
+fn workspace_symbols_find_names_in_other_files_and_unsaved_text() {
+    let mut editor = Editor::new(&[], &[
+        ("a.rt", "fn on_disk() {}"),
+        ("src/b.rs", "struct P;\nimpl P { /*𝄞*/ fn find_book(&self) {} }"),
+        ("target/c.rt", "fn find_book() {}"),
+        (".hidden/d.rt", "fn find_book() {}"),
+        ("notes.txt", "fn find_book() {}"),
+    ]);
+    editor.open("a.rt", "fn find_book() {}");
+    let query = r#"{"query":"fB"}"#;
+    let answer = editor.ask("workspace/symbol", query);
+    assert_eq!(answer.matches(r#""name":"find_book""#).count(), 2, "{answer}");
+    for (file, kind) in [("a.rt", 12), ("src/b.rs", 6)] {
+        let uri = editor.folder.uri(file);
+        assert!(answer.contains(&format!(r#""kind":{kind},"location":{{"uri":"{uri}""#)), "{answer}");
+    }
+    assert!(answer.contains(r#""containerName":"impl P""#), "{answer}");
+    assert!(answer.contains(r#""start":{"line":1,"character":19},"end":{"line":1,"character":28}"#), "{answer}");
+    assert!(editor.ask("workspace/symbol", r#"{"query":"bf"}"#).contains(r#""result":[]"#));
+    editor.change("a.rt", "fn search() {}");
+    assert_eq!(editor.ask("workspace/symbol", query).matches("find_book").count(), 1);
+    assert!(editor.ask("workspace/symbol", r#"{"query":"search"}"#).contains(r#""name":"search""#));
+    let disk = r#"{"query":"on_disk"}"#;
+    assert!(editor.ask("workspace/symbol", disk).contains(r#""result":[]"#));
+    editor.change("a.rt", "fn новое() {}");
+    assert!(editor.ask("workspace/symbol", r#"{"query":"НВО"}"#).contains(r#""name":"новое""#));
+    editor.tell("textDocument/didClose", "a.rt", "}");
+    assert!(editor.ask("workspace/symbol", disk).contains(r#""name":"on_disk""#));
+    fs::write(editor.folder.0.join("a.rt"), "fn changed_on_disk() {}").unwrap();
+    assert!(editor.ask("workspace/symbol", disk).contains(r#""name":"changed_on_disk""#));
+    fs::remove_file(editor.folder.0.join("a.rt")).unwrap();
+    assert!(editor.ask("workspace/symbol", disk).contains(r#""result":[]"#));
+    editor.open("target/ignored.rt", "fn find_book() {}");
+    assert_eq!(editor.ask("workspace/symbol", query).matches(r#""location":"#).count(), 1);
+}
+
+#[test]
+fn workspace_symbols_need_a_folder_and_limit_the_answer() {
+    let mut editor = Editor { server: Server::new(Vec::new()), folder: Folder::new(&[]), now: Instant::now() };
+    let answer = editor.ask("initialize", r#"{"rootUri":null}"#);
+    assert!(answer.contains(r#""workspaceSymbolProvider":true"#), "{answer}");
+    let all = r#"{"query":""}"#;
+    assert!(editor.ask("workspace/symbol", all).contains(r#""result":[]"#));
+    let mut editor = Editor::new(&[], &[("z.rt", "fn last() {}\nfn go() {}")]);
+    let mut text = String::new();
+    for i in 0..=crate::lookup::MAX_OFFERED {
+        text.push_str(&format!("fn get_one_{i}() {{}}\n"));
+    }
+    editor.open("new.rt", &text);
+    let answer = editor.ask("workspace/symbol", all);
+    assert_eq!(answer.matches(r#""location":"#).count(), crate::lookup::MAX_OFFERED);
+    assert!(editor.ask("workspace/symbol", r#"{"query":"last"}"#).contains(r#""name":"last""#));
+    // An exact hit in a later file must survive a page of loose matches.
+    let answer = editor.ask("workspace/symbol", r#"{"query":"GO"}"#);
+    assert!(answer.contains(r#""result":[{"name":"go""#));
+    assert_eq!(answer.matches(r#""location":"#).count(), crate::lookup::MAX_OFFERED);
+}
+
+#[test]
 fn a_session_answers_each_request() {
     let mut editor = Editor::new(&[], &[("src/lib.rt", "")]);
     let uri = editor.folder.uri("src/lib.rt");
@@ -786,6 +845,10 @@ fn nothing_outside_the_workspace_is_read_for_a_request() {
     let open = format!(r#"{{"method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","text":"{text}"}}}}}}"#, out[0]);
     editor.server.read(open.as_bytes());
     assert!(ask(&mut editor, "hover", &out[0]).contains("fn go()"));
+    editor.open("linked/a.rt", "fn hidden() {}");
+    let answer = editor.ask("workspace/symbol", r#"{"query":""}"#);
+    assert_eq!(answer.matches(r#""location":"#).count(), 1, "{answer}");
+    assert!(answer.contains(&inside), "{answer}");
     let of_stay = format!(r#"{{"textDocument":{{"uri":"{}"}},"position":{{"line":0,"character":12}}}}"#, out[0]);
     assert!(editor.ask("textDocument/definition", &of_stay).contains(r#""result":null"#));
 }

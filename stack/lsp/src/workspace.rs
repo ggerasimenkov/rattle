@@ -15,6 +15,7 @@ use json::Value;
 
 use crate::lookup::Found;
 use crate::source::{Decl, Source};
+use crate::symbols::{symbols, Symbol};
 
 /// The most source files that are looked for, and the longest that is read.
 const MAX_FILES: usize = 20_000;
@@ -47,11 +48,21 @@ struct Below {
 /// When a file was last changed, and its length then.
 type Stamp = (Option<SystemTime>, u64);
 
+fn stamp(path: &Path) -> Option<Stamp> {
+    let about = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_FILE)?;
+    Some((about.modified().ok(), about.len()))
+}
+
+fn skipped(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.') || name == "target" || name == "node_modules"
+}
+
 #[derive(Default)]
 pub struct Workspace {
     pub root: PathBuf,
     pub open: HashMap<PathBuf, Open>,
     read: HashMap<PathBuf, (Stamp, Rc<Source>)>,
+    outlines: HashMap<PathBuf, (Stamp, Rc<Vec<Symbol>>)>,
 }
 
 impl Workspace {
@@ -59,8 +70,7 @@ impl Workspace {
         if let Some(open) = self.open.get(path) {
             return Some(Rc::clone(&open.source));
         }
-        let about = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= MAX_FILE)?;
-        let stamp = (about.modified().ok(), about.len());
+        let stamp = stamp(path)?;
         if let Some((read, source)) = self.read.get(path)
             && *read == stamp
         {
@@ -69,6 +79,39 @@ impl Workspace {
         let source = Rc::new(Source::new(fs::read_to_string(path).ok()?));
         self.read.insert(path.to_owned(), (stamp, Rc::clone(&source)));
         Some(source)
+    }
+
+    /// A workspace search keeps only the outline of each file it reads.
+    /// An open document always supplies its own text.
+    pub fn outline(&mut self, path: &Path) -> Option<Rc<Vec<Symbol>>> {
+        if let Some(open) = self.open.get(path) {
+            return Some(Rc::new(symbols(&open.source)));
+        }
+        let stamp = stamp(path)?;
+        if let Some((old, outline)) = self.outlines.get(path)
+            && stamp.0.is_some() && *old == stamp
+        {
+            return Some(Rc::clone(outline));
+        }
+        let source = Source::new(fs::read_to_string(path).ok()?);
+        let outline = Rc::new(symbols(&source));
+        self.outlines.insert(path.to_owned(), (stamp, Rc::clone(&outline)));
+        Some(outline)
+    }
+
+    /// Open documents can also be behind a link or in a folder the walk skips.
+    pub fn symbol_files(&mut self) -> Vec<PathBuf> {
+        let mut files = self.files();
+        files.retain(|p| {
+            let Ok(inside) = p.strip_prefix(&self.root) else { return false };
+            if inside.iter().any(skipped) {
+                return false;
+            }
+            !self.open.contains_key(p) || real(&self.root).is_some_and(|root| real(p) == Some(root.join(inside)))
+        });
+        let current: HashSet<_> = files.iter().collect();
+        self.outlines.retain(|p, _| current.contains(p));
+        files
     }
 
     /// Whether a file is below the workspace's folder, wherever links lead.
@@ -225,7 +268,7 @@ impl Workspace {
                     }
                 };
                 let (name, path) = (entry.file_name(), entry.path());
-                let is_skipped = name.to_string_lossy().starts_with('.') || name == "target" || name == "node_modules";
+                let is_skipped = skipped(&name);
                 if kind.is_dir() && !is_skipped {
                     folders.push(path);
                 } else if kind.is_file() && is_wanted(&path) {

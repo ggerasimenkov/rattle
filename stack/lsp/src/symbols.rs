@@ -15,18 +15,19 @@ pub struct Symbol {
     pub what: Option<What>,
     pub is_method: bool,
     pub whole: Range<usize>,
-    /// The name's place, which is in `whole`.
-    pub at: Range<usize>,
+    /// Line and UTF-16 column, so a search need not keep the text of every file.
+    pub at: Range<[usize; 2]>,
     pub inside: Vec<Symbol>,
 }
 
 pub fn symbols(source: &Source) -> Vec<Symbol> {
+    let place = |offset| <[usize; 2]>::from(source.lines.place(&source.text, offset));
     let of_decls = source.decls.iter().map(|d| Symbol {
         name: d.name.clone(),
         what: Some(d.what),
         is_method: d.member && d.what == What::Fn,
         whole: d.whole.clone(),
-        at: d.at.clone(),
+        at: place(d.at.start)..place(d.at.end),
         inside: Vec::new(),
     });
     let of_impls = source.impls.iter().map(|i| Symbol {
@@ -35,7 +36,7 @@ pub fn symbols(source: &Source) -> Vec<Symbol> {
         what: None,
         is_method: false,
         whole: i.whole.clone(),
-        at: i.head.clone(),
+        at: place(i.head.start)..place(i.head.end),
         inside: Vec::new(),
     });
     let mut all: Vec<Symbol> = of_decls.chain(of_impls).collect();

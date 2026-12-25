@@ -47,6 +47,10 @@ async function session(port) {
                 clear: () => seen.problems.clear(),
             }),
             registerDocumentSymbolProvider: record("symbols"),
+            registerWorkspaceSymbolProvider(provider) {
+                seen.providers.workspace = provider;
+                return {dispose() {}};
+            },
             registerHoverProvider: record("hover"),
             registerDefinitionProvider: record("definition"),
             registerReferenceProvider: record("references"),
@@ -73,6 +77,7 @@ async function session(port) {
         Range: plain("line", "character", "endLine", "endCharacter"),
         Location: plain("uri", "range"),
         DocumentSymbol: plain("name", "detail", "kind", "range", "selectionRange"),
+        SymbolInformation: plain("name", "kind", "containerName", "location"),
         Hover: plain("contents"),
         MarkdownString: plain("value"),
         CompletionItem: plain("label", "kind"),
@@ -111,6 +116,8 @@ async function session(port) {
     await extension.activate({subscriptions: []});
     assert.match(seen.log, /rattle-lsp\.path is empty/);
     assert.equal(await hover(), null);
+    const search = (query) => seen.providers.workspace.provideWorkspaceSymbols(query, {isCancellationRequested: false});
+    assert.equal(await search("go"), null);
     // The program is not started in a workspace that is not trusted.
     fs.writeFileSync("bridge", `#!/usr/bin/env node
         const it = require("node:net").connect(${port}, "127.0.0.1");
@@ -158,8 +165,19 @@ async function session(port) {
     assert.deepEqual(outline.map(tree), [["P", 22, [["x", 7, []]]], ["impl P", 18, [["f", 5, []]]]]);
     assert.deepEqual(Object.values(outline[0].range), [0, 0, 0, 18]);
     assert.deepEqual(Object.values(outline[0].selectionRange), [0, 7, 0, 8]);
+    const [method] = await search("F");
+    assert.deepEqual([method.name, method.kind, method.containerName], ["f", 5, "impl P"]);
+    assert.deepEqual(plainly(method.location), {...place, range: [1, 12, 1, 13]});
+    const [onDisk] = await search("g");
+    assert.equal(onDisk.name, "g");
+    assert.deepEqual(plainly(onDisk.location), {uri: pathToFileURL(more).href, range: [0, 3, 0, 4]});
+    const token = {isCancellationRequested: false};
+    const pending = seen.providers.workspace.provideWorkspaceSymbols("g", token);
+    token.isCancellationRequested = true;
+    assert.equal(await pending, null);
     type("");
     assert.deepEqual(await symbols(), []);
+    assert.deepEqual(await search("F"), []);
 
     // A restart gives the new server the text in the editor, not the one on the disk.
     type("\n\nfn new() { new(); }");
