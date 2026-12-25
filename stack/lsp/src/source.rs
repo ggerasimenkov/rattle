@@ -169,21 +169,49 @@ impl Source {
     /// Where an expression can start, even when the value is not called.
     /// Keep `type T = C` and `let _: Option<C>` on the type side.
     pub fn is_value(&self, token: usize) -> bool {
+        // In `if x {` the brace starts the body, not a struct literal.
+        if token > 0 && matches!(self.word(token - 1), Some("if" | "while" | "match" | "in")) {
+            return !self.is(token + 1, "::");
+        }
         if self.is(token + 1, "{") || self.is(token + 1, "::") {
             return false;
         }
         if self.is(token + 1, "(") {
             return true;
         }
-        let Some(before) = token.checked_sub(1) else { return false };
-        if self.is(before, "=") {
-            let mut statement = (0..before).rev().take_while(|&i| !self.is(i, ";") && !self.is(i, "{") && !self.is(i, "}"));
-            return !statement.any(|i| self.word(i) == Some("type") || self.is(i, "<"));
+        if self.is(token + 1, ".") || self.is(token + 1, "?") {
+            return true;
         }
-        if self.is(before, "(") && before > 0 {
-            return self.word(before - 1).is_some_and(|s| !KEYWORDS.contains(&s) && s.starts_with(char::is_lowercase));
+        // Look past a borrow and the enclosing list. In `f(1, &x)` the
+        // parentheses belong to a call, in `let _: (u8, &x)` to a type.
+        let mut start = token;
+        while let Some(before) = start.checked_sub(1) {
+            if self.is(before, "=") {
+                let mut statement = (0..before).rev().take_while(|&i| !self.is(i, ";") && !self.is(i, "{") && !self.is(i, "}"));
+                return !statement.any(|i| self.word(i) == Some("type") || self.is(i, "<"));
+            }
+            if self.is(before, "(") || self.is(before, "[") || self.is(before, ",") {
+                let Some(open) = self.opening(start) else { return false };
+                // A comma in `f(g::<A, B>())` need not separate arguments of f.
+                if !(self.is(open, "(") || self.is(open, "[")) || (open..before).any(|i| self.is(i, "<")) {
+                    return false;
+                }
+                if open > 0 && self.word(open - 1).is_some_and(|s| !KEYWORDS.contains(&s) && s.starts_with(char::is_lowercase)) {
+                    return true;
+                }
+                start = open;
+            } else if self.is(before, "&") {
+                if before > 0 && self.word(before - 1).is_some_and(|s| !KEYWORDS.contains(&s)) {
+                    return true;
+                }
+                start = before;
+            } else {
+                return matches!(self.tokens[before].kind, Kind::Mark(b'{' | b';' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'|' | b'!'))
+                    || (before > 0 && (self.is(before - 1, "=>") || self.is(before - 1, "..")))
+                    || matches!(self.word(before), Some("return" | "if" | "while" | "match" | "in"));
+            }
         }
-        self.is(before, "{") || self.is(before, ";") || self.word(before) == Some("return")
+        false
     }
 
     pub fn in_attribute(&self, offset: usize) -> bool {

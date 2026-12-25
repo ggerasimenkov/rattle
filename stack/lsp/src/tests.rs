@@ -470,6 +470,7 @@ fn a_function_can_have_the_name_of_an_imported_type() {
     let head = "mod a { pub struct B {} }\nuse a::B as C;\nfn C() {}";
     assert_eq!(line_of(&format!("{head}\nfn f(_: &C) {{ <|>C(); }}")), 3);
     assert_eq!(line_of(&format!("{head}\nfn f() {{ let _ = (1, <|>C()); }}")), 3);
+    assert_eq!(line_of(&format!("{head}\nstruct P {{ x: () }} fn f() {{ let _ = P {{ x: <|>C() }}; }}")), 3);
     let text = format!("{head}\nfn f(_: &<|>C) {{ C(); }}");
     assert_eq!(line_of(&text), 1);
     assert_eq!(used(&[("lib.rt", &text)]), ["lib.rt:2!", "lib.rt:4"]);
@@ -624,6 +625,43 @@ fn a_parameter_can_share_the_name_of_an_imported_type() {
     assert!(renamed(&[("lib.rt", &text)], "n").is_err());
     let pattern = "mod a { pub const N: u8 = 1; } use a::N as C; fn f(<|>C: u8) { C; }";
     assert!(renamed(&[("lib.rt", pattern)], "n").is_err());
+}
+
+#[test]
+fn a_variable_hides_an_import_in_expressions() {
+    let head = "mod a { pub mod inner {} }\nuse a::inner as cfg;";
+    for expr in [
+        "if <|>cfg.x == 1 {}", "if <|>cfg {}", "match <|>cfg.x { _ => () }", "1 + <|>cfg", "2 * <|>cfg", "*<|>cfg",
+        "g(1, <|>cfg)", "g(&<|>cfg)", "m!(<|>cfg)", "!<|>cfg.x", "g(1, <|>cfg?)", "a[<|>cfg]", "(<|>cfg, 0)",
+        "P { x: 1, <|>cfg, y: 2 }", "P { ..<|>cfg }", "match x { _ => <|>cfg }",
+    ] {
+        assert_eq!(line_of(&format!("{head}\nfn f(cfg: B) {{\n {expr}; }}")), 3, "{expr}");
+    }
+    assert_eq!(line_of(&format!("{head}\nfn f() {{ let _ = |cfg: u8|\n <|>cfg + cfg; }}")), 3);
+    assert_eq!(line_of(&format!("{head}\nfn f(cfg: B) {{ if <|>cfg::enabled() {{}} }}")), 1);
+}
+
+#[test]
+fn renaming_a_variable_leaves_the_import_alone() {
+    let head = "mod a { pub mod inner {} }\nuse a::inner as cfg;";
+    let text = format!("{head}\nfn f(cfg: u8) {{\n g(1, <|>cfg);\n g(&cfg); }}");
+    let files = [("lib.rt", text.as_str())];
+    assert_eq!(used(&files), ["lib.rt:3!", "lib.rt:4", "lib.rt:5"]);
+    assert_eq!(renamed(&files, "n").unwrap(), [format!("{head}\nfn f(n: u8) {{\n g(1, n);\n g(&n); }}")]);
+    let text = format!("{head}\nfn f(<|>cfg: u8) {{ let _ = P {{ x: 1, cfg }}; }}");
+    assert!(renamed(&[("lib.rt", &text)], "n").is_err());
+    let text = "mod inner; use inner as cfg; fn f(<|>cfg: u8) { g(1, cfg); }";
+    let result = renamed(&[("lib.rt", text), ("inner.rt", "")], "n").unwrap();
+    assert_eq!(result[0], "mod inner; use inner as cfg; fn f(n: u8) { g(1, n); }");
+
+    let head = "mod a { pub struct Record {} }\nuse a::Record as cfg;";
+    for ty in ["&<|>cfg", "(u8, <|>cfg)", "Result<u8, <|>cfg>", "[<|>cfg; 2]"] {
+        assert_eq!(line_of(&format!("{head}\nfn f(cfg: u8) {{ let _: {ty}; }}")), 1, "{ty}");
+    }
+    let text = format!("{head}\nfn f(<|>cfg: u8) {{ m!(cfg); }}");
+    assert!(renamed(&[("lib.rt", &text)], "n").is_err());
+    let text = format!("{head}\nfn f(<|>cfg: u8) {{ g(h::<u8, cfg>()); }}");
+    assert!(renamed(&[("lib.rt", &text)], "n").is_err());
 }
 
 #[test]

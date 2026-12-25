@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::lexer::{is_word, Kind};
-use crate::lookup::{choose, declared, definitions, first_of_path, named, own_name, shown, token_at, Declared, Found, Key, Named, Reach};
+use crate::lookup::{choose, declared, definitions, first_of_path, is_shorthand, named, own_name, shown, token_at, Declared, Found, Key, Named, Reach};
 use crate::source::{Decl, Source, What, KEYWORDS};
 use crate::workspace::{is_source, Missed, Workspace};
 
@@ -222,7 +222,7 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
             Some(Named::Variable(of)) if of == bind => {
                 // A value and an imported type can have the same name.
                 if let Some(local) = source.alias(token) {
-                    if source.in_attribute(at) || source.in_import(at) || source.in_clause(at) {
+                    if source.in_attribute(at) || source.in_import(at) || source.in_clause(at) || in_macro(source, token) {
                         return refuse(workspace, at, OTHER_NAME);
                     }
                     if checked != Some(local) && !crate::lookup::imports_only_type(workspace, path, source, local) {
@@ -423,20 +423,6 @@ fn label_owner(source: &Source, token: usize) -> Option<&str> {
     }
     let owner = source.word(source.opening(token)?.checked_sub(1)?)?;
     if owner == "Self" { source.owner_at(source.tokens[token].start) } else { Some(owner) }
-}
-
-/// Whether it is the `x` of `Point { x, y }`.
-fn is_shorthand(source: &Source, token: usize) -> bool {
-    let starts = token > 0 && (source.is(token - 1, "{") || source.is(token - 1, ",") || matches!(source.word(token - 1), Some("ref" | "mut")));
-    if !starts || !(source.is(token + 1, ",") || source.is(token + 1, "}")) {
-        return false;
-    }
-    let Some(open) = source.opening(token).filter(|&open| source.is(open, "{")) else {
-        return false;
-    };
-    // Not the braces of a block, as in `if a { x }`.
-    let of = open.checked_sub(1).and_then(|before| source.word(before));
-    of.is_some_and(|of| of.starts_with(char::is_uppercase)) || (open > 0 && source.is(open - 1, ">"))
 }
 
 /// Whether a contract declares it there: `(x : T) → ..` or `λ x. ..`.

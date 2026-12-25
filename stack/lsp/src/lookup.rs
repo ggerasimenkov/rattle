@@ -159,7 +159,7 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
         let live = live.filter(|(_, b)| if b.is_type {
             !in_clause && !source.in_import(at) && !source.in_attribute(at) && (!is_label || in_where(source, token))
         } else {
-            !is_path && !is_label && (b.at.start == at || alias.is_none() || source.is_value(token))
+            !is_path && !is_label && (b.at.start == at || alias.is_none() || source.is_value(token) || is_shorthand(source, token))
         });
         // The variable itself, if this is where it starts, or else the last one before.
         if let Some((bind, _)) = live.max_by_key(|(_, b)| (b.at.start == at, b.at.start)) {
@@ -177,6 +177,20 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
         return Some(Named::ThroughAlias(local));
     }
     (!in_clause).then_some(Named::Other(Key { reach, is_macro }))
+}
+
+/// Whether it is the `x` of `Point { x, y }`.
+pub fn is_shorthand(source: &Source, token: usize) -> bool {
+    let starts = token > 0 && (source.is(token - 1, "{") || source.is(token - 1, ",") || matches!(source.word(token - 1), Some("ref" | "mut")));
+    if !starts || !(source.is(token + 1, ",") || source.is(token + 1, "}")) {
+        return false;
+    }
+    let Some(open) = source.opening(token).filter(|&open| source.is(open, "{")) else {
+        return false;
+    };
+    // Not the braces of a block, as in `if a { x }`.
+    let of = open.checked_sub(1).and_then(|before| source.word(before));
+    of.is_some_and(|of| of.starts_with(char::is_uppercase)) || (open > 0 && source.is(open - 1, ">"))
 }
 
 /// A later predicate in a where clause looks like a field label: `, T: Bound`.
@@ -376,13 +390,18 @@ fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) 
     Vec::new()
 }
 
-/// A named-field struct has no value constructor that a parameter pattern
-/// could name. A constant, a unit struct or an unknown import is not safe.
+/// A module or a named-field struct has no value constructor that a parameter
+/// pattern could name. A constant, a unit struct or an unknown import is not safe.
 pub fn imports_only_type(workspace: &mut Workspace, path: &Path, source: &Source, local: usize) -> bool {
     let targets = imported(workspace, path, source, original(source, local));
     let [one] = targets.as_slice() else { return false };
+    // A module in a file of its own points at the start of that file.
+    if one.at.is_empty() {
+        return true;
+    }
     let Some(file) = workspace.source(&one.path) else { return false };
-    file.decls.iter().any(|d| d.at == one.at && d.what == What::Struct && file.text[d.whole.clone()].ends_with('}'))
+    let Some(item) = file.decls.iter().find(|d| d.at == one.at) else { return false };
+    item.what == What::Mod || (item.what == What::Struct && file.text[item.whole.clone()].ends_with('}'))
 }
 
 /// Modules keep their members in one place. An impl can be elsewhere in

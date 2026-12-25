@@ -58,8 +58,11 @@ written. An import with `as _` binds no name.
 
 A value can share a name with an imported type. For example, after
 `use a::Record as C`, `let handler = C` can refer to a function `C` while
-`let x: C` still names the type. A local rename is refused if the same
-spelling could also refer to the import in that function.
+`let x: C` still names the type. After `use a::inner as cfg`, a parameter
+named `cfg` takes precedence in `if cfg.enabled` and `send(1, cfg)`, while
+`cfg::read()` still uses the module. A local rename is refused if the same
+spelling could also refer to the import in that function, including in a
+macro argument.
 
 ## Rename
 
