@@ -7,8 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use crate::symbols::{symbols, Symbol};
 use crate::uses;
 use crate::workspace::{Open, Workspace};
 
-/// How often a check that runs, or is about to, is looked at.
+/// How often to look for checks and searches that have finished.
 const TICK: Duration = Duration::from_millis(20);
 
 /// The most of a failed check's report that is passed on as it is.
@@ -37,6 +38,7 @@ const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const UNKNOWN_METHOD: i32 = -32601;
 const NOT_INITIALIZED: i32 = -32002;
+const REQUEST_CANCELLED: i32 = -32800;
 const REQUEST_FAILED: i32 = -32803;
 
 #[derive(PartialEq)]
@@ -56,6 +58,7 @@ pub struct Server {
     shown: HashSet<String>,
     /// Only search a folder chosen by the editor.
     has_root: bool,
+    searches: Searches,
     /// Whether the editor can show symbols inside one another.
     has_tree: bool,
     /// Whether it can take changes for one version of a file.
@@ -79,7 +82,7 @@ pub fn run(mut input: impl BufRead + Send + 'static, mut output: impl Write, mut
         }
     });
     loop {
-        let message = if server.check.is_idle() {
+        let message = if server.check.is_idle() && server.searches.pending.is_empty() {
             receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             receiver.recv_timeout(TICK)
@@ -105,7 +108,7 @@ impl Server {
         let (workspace, check) = (Workspace::default(), Check::new(check));
         Server {
             state: State::New, workspace, check, shown: HashSet::new(),
-            has_root: false, has_tree: false, has_versions: false, plain_hover: false,
+            has_root: false, searches: Searches::default(), has_tree: false, has_versions: false, plain_hover: false,
         }
     }
 
@@ -118,8 +121,19 @@ impl Server {
         let nothing = Value::Null;
         let asked = message.get("params").unwrap_or(&nothing);
         match (message.get("method").and_then(Value::as_str), message.get("id")) {
+            (Some("workspace/symbol"), Some(id)) if self.state == State::Ready => {
+                let Some(query) = asked.get("query").and_then(Value::as_str) else {
+                    return vec![reply(id, Value::Null)];
+                };
+                if !self.has_root {
+                    return vec![reply(id, Value::Array(Vec::new()))];
+                }
+                self.searches.start(&self.workspace, id, query);
+                Vec::new()
+            }
+            (Some("$/cancelRequest"), None) => self.searches.cancel(asked.get("id")),
             (Some(method), Some(id)) => vec![match self.request(method, asked) {
-                Ok(result) => object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result)]),
+                Ok(result) => reply(id, result),
                 Err((code, why)) => refusal(id, code, &why),
             }],
             (Some(method), None) => {
@@ -154,6 +168,7 @@ impl Server {
             (State::New, _) => Err((NOT_INITIALIZED, "`initialize` comes first".to_owned())),
             (State::ShutDown | State::Ended(_), _) => Err((INVALID_REQUEST, "the server is shut down".to_owned())),
             (State::Ready, "shutdown") => {
+                self.searches.pending.clear();
                 self.state = State::ShutDown;
                 Ok(Value::Null)
             }
@@ -162,7 +177,6 @@ impl Server {
             (State::Ready, "textDocument/completion") => Ok(self.completion(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/references") => Ok(self.references(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/documentSymbol") => Ok(self.symbols(asked).unwrap_or(Value::Null)),
-            (State::Ready, "workspace/symbol") => Ok(self.workspace_symbols(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/prepareRename") => self.rename(asked, false),
             (State::Ready, "textDocument/rename") => self.rename(asked, true),
             (State::Ready, _) => Err((UNKNOWN_METHOD, format!("`{method}` is not supported"))),
@@ -211,15 +225,21 @@ impl Server {
     }
 
     fn put(&mut self, path: PathBuf, uri: &str, version: Value, text: &str) {
-        let source = Rc::new(Source::new(text.to_owned()));
+        let source = Arc::new(Source::new(text.to_owned()));
         self.workspace.open.insert(path, Open { uri: uri.to_owned(), version, source });
     }
 
-    /// Starts or ends a check if it is time, and gives what to tell the editor.
+    /// Also collect search results while the editor is otherwise idle.
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<Value> {
         if self.state != State::Ready {
             return Vec::new();
         }
+        let mut messages = self.searches.answers();
+        messages.extend(self.diagnostics(now));
+        messages
+    }
+
+    fn diagnostics(&mut self, now: Instant) -> Vec<Value> {
         let open = &self.workspace.open;
         let texts = || -> HashMap<PathBuf, String> {
             open.iter().map(|(path, open)| (path.clone(), open.source.text.clone())).collect()
@@ -294,7 +314,7 @@ impl Server {
     /// Where a reported place is in the workspace.
     fn reported(&mut self, place: &report::Place, ended: &Ended) -> Option<(String, Value)> {
         let path = ended.shadow.original(&self.workspace.root, Path::new(&place.path));
-        let uri = self.uri(&path)?;
+        let uri = self.workspace.uri(&path)?;
         let line = place.line - 1;
         let source = self.workspace.source(&path);
         let shown = source.as_ref().map_or("", |s| s.lines.line(&s.text, line));
@@ -307,17 +327,9 @@ impl Server {
         Some((uri, range([line, column(start)], [line, column(start + place.width)])))
     }
 
-    /// A file's URI, as the editor writes it if the file is open.
-    fn uri(&self, path: &Path) -> Option<String> {
-        match self.workspace.open.get(path) {
-            Some(open) => Some(open.uri.clone()),
-            None => uri_of(path),
-        }
-    }
-
     /// The file that a request names, which can be any path: only an open file or
     /// one of the workspace is read.
-    fn asked(&mut self, path: &Path) -> Option<Rc<Source>> {
+    fn asked(&mut self, path: &Path) -> Option<Arc<Source>> {
         let is_ours = self.workspace.open.contains_key(path) || self.workspace.holds(path);
         if is_ours { self.workspace.source(path) } else { None }
     }
@@ -348,7 +360,7 @@ impl Server {
 
     fn location(&mut self, path: &Path, at: &Range<usize>) -> Option<Value> {
         let source = self.workspace.source(path)?;
-        Some(object([("uri", Value::String(self.uri(path)?)), ("range", range_of(&source, at))]))
+        Some(object([("uri", Value::String(self.workspace.uri(path)?)), ("range", range_of(&source, at))]))
     }
 
     fn references(&mut self, asked: &Value) -> Option<Value> {
@@ -371,47 +383,11 @@ impl Server {
             return Some(Value::Array(tree.iter().map(|s| nested(&source, s)).collect()));
         }
         let mut list = Vec::new();
-        let uri = self.uri(&path)?;
+        let uri = self.workspace.uri(&path)?;
         visit(&tree, None, &mut |symbol, around| {
             list.push(flat(&uri, symbol, around, range_of(&source, &symbol.whole)));
         });
         Some(Value::Array(list))
-    }
-
-    fn workspace_symbols(&mut self, asked: &Value) -> Option<Value> {
-        let query = asked.get("query")?.as_str()?;
-        let mut exact = Vec::new();
-        if !self.has_root {
-            return Some(Value::Array(exact));
-        }
-        let mut other = Vec::new();
-        let query: String = query.chars().flat_map(char::to_lowercase).collect();
-        for path in self.workspace.symbol_files() {
-            let Some(uri) = self.uri(&path) else { continue };
-            let Some(tree) = self.workspace.outline(&path) else { continue };
-            visit(&tree, None, &mut |symbol, around| {
-                // Keep looking for exact names after looser matches have filled the list.
-                let letters = || symbol.name.chars().flat_map(char::to_lowercase);
-                let list = if query.is_empty() || letters().eq(query.chars()) {
-                    &mut exact
-                } else {
-                    // The editor scores the names whose letters occur in order.
-                    let mut rest = letters();
-                    if other.len() == lookup::MAX_OFFERED || !query.chars().all(|c| rest.any(|letter| letter == c)) {
-                        return;
-                    }
-                    &mut other
-                };
-                if list.len() < lookup::MAX_OFFERED {
-                    list.push(flat(&uri, symbol, around, range(symbol.at.start, symbol.at.end)));
-                }
-            });
-            if exact.len() == lookup::MAX_OFFERED {
-                break;
-            }
-        }
-        exact.extend(other.into_iter().take(lookup::MAX_OFFERED - exact.len()));
-        Some(Value::Array(exact))
     }
 
     /// The changes of a rename, or only whether there can be one.
@@ -432,7 +408,7 @@ impl Server {
         };
         let mut changes = Vec::new();
         for (path, places) in edits {
-            let (Some(source), Some(uri)) = (self.workspace.source(&path), self.uri(&path)) else {
+            let (Some(source), Some(uri)) = (self.workspace.source(&path), self.workspace.uri(&path)) else {
                 return Err(failed(format!("{} can't be read", path.display())));
             };
             let change = |at: &Range<usize>| object([("range", range_of(&source, at)), ("newText", string(new))]);
@@ -495,6 +471,128 @@ impl Server {
             object(entries)
         });
         Some(object([("isIncomplete", Value::Bool(cut)), ("items", Value::Array(items.collect()))]))
+    }
+}
+
+/// One worker per server owns the outline cache. It sees the open documents
+/// as they were when each request arrived, without copying their source text.
+#[derive(Default)]
+struct Searches {
+    worker: Option<mpsc::Sender<Search>>,
+    pending: Vec<Pending>,
+}
+
+struct Search {
+    query: String,
+    open: HashMap<PathBuf, Open>,
+    answer: mpsc::Sender<Value>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct Pending {
+    id: Value,
+    answer: mpsc::Receiver<Value>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Searches {
+    fn start(&mut self, workspace: &Workspace, id: &Value, query: &str) {
+        let worker = self.worker.get_or_insert_with(|| {
+            let root = workspace.root.clone();
+            let (send, jobs) = mpsc::channel::<Search>();
+            thread::spawn(move || {
+                let mut files = Workspace::default();
+                files.root = root;
+                while let Ok(job) = jobs.recv() {
+                    let cancelled = || job.cancelled.load(Ordering::Relaxed);
+                    if !cancelled() {
+                        files.open = job.open;
+                        let result = files.workspace_symbols(&job.query, &cancelled);
+                        files.open.clear();
+                        let _ = job.answer.send(result);
+                    }
+                }
+            });
+            send
+        });
+        let (answer, receive) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let job = Search { query: query.to_owned(), open: workspace.open.clone(), answer, cancelled: Arc::clone(&cancelled) };
+        if worker.send(job).is_err() {
+            self.worker = None;
+        }
+        self.pending.push(Pending { id: id.clone(), answer: receive, cancelled });
+    }
+
+    fn cancel(&mut self, id: Option<&Value>) -> Vec<Value> {
+        let Some(at) = self.pending.iter().position(|p| Some(&p.id) == id) else {
+            return Vec::new();
+        };
+        vec![refusal(&self.pending.remove(at).id, REQUEST_CANCELLED, "search cancelled")]
+    }
+
+    fn answers(&mut self) -> Vec<Value> {
+        let mut answers = Vec::new();
+        self.pending.retain(|p| {
+            answers.push(match p.answer.try_recv() {
+                Ok(result) => reply(&p.id, result),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => refusal(&p.id, REQUEST_FAILED, "search stopped"),
+            });
+            false
+        });
+        answers
+    }
+}
+
+impl Workspace {
+    /// A file's URI, as the editor writes it if the file is open.
+    fn uri(&self, path: &Path) -> Option<String> {
+        match self.open.get(path) {
+            Some(open) => Some(open.uri.clone()),
+            None => uri_of(path),
+        }
+    }
+
+    fn workspace_symbols(&mut self, query: &str, cancelled: &dyn Fn() -> bool) -> Value {
+        let mut exact = Vec::new();
+        let mut other = Vec::new();
+        let query: String = query.chars().flat_map(char::to_lowercase).collect();
+        for path in self.symbol_files(cancelled) {
+            if cancelled() {
+                break;
+            }
+            let Some(uri) = self.uri(&path) else { continue };
+            let Some(tree) = self.outline(&path) else { continue };
+            visit(&tree, None, &mut |symbol, around| {
+                // Keep looking for exact names after looser matches have filled the list.
+                let letters = || symbol.name.chars().flat_map(char::to_lowercase);
+                let list = if query.is_empty() || letters().eq(query.chars()) {
+                    &mut exact
+                } else {
+                    // The editor scores the names whose letters occur in order.
+                    let mut rest = letters();
+                    if other.len() == lookup::MAX_OFFERED || !query.chars().all(|c| rest.any(|letter| letter == c)) {
+                        return;
+                    }
+                    &mut other
+                };
+                if list.len() < lookup::MAX_OFFERED {
+                    list.push(flat(&uri, symbol, around, range(symbol.at.start, symbol.at.end)));
+                }
+            });
+            if exact.len() == lookup::MAX_OFFERED {
+                break;
+            }
+        }
+        exact.extend(other.into_iter().take(lookup::MAX_OFFERED - exact.len()));
+        Value::Array(exact)
     }
 }
 
@@ -600,6 +698,10 @@ fn range(start: [usize; 2], end: [usize; 2]) -> Value {
         object([("line", Value::Number(line as f64)), ("character", Value::Number(column as f64))])
     };
     object([("start", place(start)), ("end", place(end))])
+}
+
+fn reply(id: &Value, result: Value) -> Value {
+    object([("jsonrpc", string("2.0")), ("id", id.clone()), ("result", result)])
 }
 
 fn refusal(id: &Value, code: i32, why: &str) -> Value {

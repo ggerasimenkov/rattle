@@ -98,6 +98,10 @@ Exact names come first. The answer has at most 500 entries, even for an
 empty query. Each entry leads to the name and includes its enclosing
 symbol, if any, so you can tell two methods apart.
 
+Search runs in the background on the open documents as they were when
+you asked. The server still handles edits and other requests while it reads
+the folder. Send `$/cancelRequest` to stop a search between files.
+
 ## Use it in an editor
 
 Build it: `STACK_OUT=DIR stack/test.sh lsp` leaves the program at `DIR/lsp`. Open
@@ -109,7 +113,8 @@ program, so they belong in your own settings and not in a project's.
 [editor/](editor) is an extension without dependencies. It gives `.rt` files
 highlighting, and starts the program for errors, hover, go to definition,
 find references, completion and workspace symbol search (Go to Symbol in
-Workspace). To try the unpublished extension, run:
+Workspace). Open a folder containing a `.rt` file to search before opening
+the file itself. To try the unpublished extension, run:
 
 ```
 code --extensionDevelopmentPath=/path/to/rattle/stack/lsp/editor /path/to/project

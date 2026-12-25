@@ -357,6 +357,16 @@ fn a_rename_that_is_not_sure_is_refused() {
 }
 
 #[test]
+fn symbol_positions_count_utf16_across_a_long_line_and_an_impl() {
+    let prefix = "fn f() {} /*𝄞*/ ".repeat(512);
+    let text = format!("{prefix}impl\r\n    P {{ /*𝄞*/ fn test() {{}} }}");
+    let all = symbols(&Source::new(text));
+    let last = all.last().unwrap();
+    assert_eq!(last.at, [0, prefix.encode_utf16().count()]..[1, 5]);
+    assert_eq!(last.inside[0].at, [1, 18]..[1, 22]);
+}
+
+#[test]
 fn symbols_are_inside_what_declares_them() {
     fn shown(symbols: &[Symbol]) -> String {
         let each = symbols.iter().map(|s| if s.inside.is_empty() { s.name.clone() } else { format!("{}({})", s.name, shown(&s.inside)) });
@@ -559,7 +569,10 @@ impl Editor {
     /// The answer to a request, as text.
     fn ask(&mut self, method: &str, params: &str) -> String {
         let message = format!(r#"{{"jsonrpc":"2.0","id":"a","method":"{method}","params":{params}}}"#);
-        let answers = self.server.read(message.as_bytes());
+        let mut answers = self.server.read(message.as_bytes());
+        if method == "workspace/symbol" && answers.is_empty() {
+            answers = self.wait();
+        }
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].get("id"), Some(&Value::String("a".to_owned())));
         json::encode(&answers[0])
@@ -592,15 +605,19 @@ impl Editor {
     /// What the check that is due led to, as text.
     fn check(&mut self) -> Vec<String> {
         self.now += PAUSE + Duration::from_secs(1);
+        self.wait().iter().map(json::encode).collect()
+    }
+
+    fn wait(&mut self) -> Vec<Value> {
         let end = Instant::now() + Duration::from_secs(30);
         while Instant::now() < end {
             let messages = self.server.tick(self.now);
             if !messages.is_empty() {
-                return messages.iter().map(json::encode).collect();
+                return messages;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("the check did not end");
+        panic!("the server did not answer");
     }
 }
 
@@ -688,6 +705,47 @@ fn hover_uses_the_first_supported_format() {
         assert_eq!(contents.get("kind").and_then(Value::as_str), Some(kind), "{formats}");
         assert_eq!(contents.get("value").and_then(Value::as_str), Some(value), "{formats}");
     }
+}
+
+#[test]
+fn workspace_search_can_be_cancelled_while_the_editor_keeps_working() {
+    let mut editor = Editor::new(&[], &[]);
+    editor.open("a.rt", "fn first() {}");
+    let search = br#"{"id":"find","method":"workspace/symbol","params":{"query":""}}"#;
+    assert!(editor.server.read(search).is_empty());
+    let keep = br#"{"id":2,"method":"workspace/symbol","params":{"query":""}}"#;
+    assert!(editor.server.read(keep).is_empty());
+    editor.change("a.rt", "fn second() {}");
+    let place = format!(r#"{{"textDocument":{{"uri":"{}"}}}}"#, editor.folder.uri("a.rt"));
+    assert!(editor.ask("textDocument/documentSymbol", &place).contains("second"));
+    let cancel = br#"{"method":"$/cancelRequest","params":{"id":"find"}}"#;
+    let replies = editor.server.read(cancel);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].get("id").unwrap().as_str(), Some("find"));
+    assert!(json::encode(&replies[0]).contains("-32800"));
+    assert!(editor.server.read(cancel).is_empty());
+    let kept = editor.wait();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].get("id"), Some(&Value::Number(2.0)));
+    assert!(json::encode(&kept[0]).contains("first"));
+    let next = editor.ask("workspace/symbol", r#"{"query":""}"#);
+    assert!(next.contains("second") && !next.contains("first"), "{next}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_file_must_still_belong_to_the_folder_when_read() {
+    use std::os::unix::fs::symlink;
+    let folder = Folder::new(&[("src/a.rt", "fn here() {}")]);
+    let other = Folder::new(&[("a.rt", "fn there() {}")]);
+    let mut workspace = Workspace::default();
+    workspace.root = folder.0.clone();
+    let files = workspace.symbol_files(&|| false);
+    assert_eq!(files, [folder.0.join("src/a.rt")]);
+    assert_eq!(workspace.outline(&files[0]).unwrap()[0].name, "here");
+    fs::rename(folder.0.join("src"), folder.0.join("old")).unwrap();
+    symlink(&other.0, folder.0.join("src")).unwrap();
+    assert!(workspace.outline(&files[0]).is_none());
 }
 
 #[test]
