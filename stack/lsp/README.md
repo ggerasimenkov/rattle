@@ -57,9 +57,11 @@ The server skips unknown kinds and ignores reports larger than 4 MiB.
 
 After a successful check, the server uses these answers to choose among
 the declarations it found itself. An edit discards them. This covers
-ordinary calls to methods in the same crate. Calls through traits, calls
-in macro expansions and calls with explicit type arguments can still give
-several answers. References and rename keep their usual rules.
+ordinary calls to methods in the same crate. If a function calls a macro,
+the compiler reports no method targets for that function, even for calls
+outside the expansion. Those calls, calls through traits and calls with
+explicit type arguments can still give several answers. References and
+rename keep their usual rules.
 
 ## What it reads
 

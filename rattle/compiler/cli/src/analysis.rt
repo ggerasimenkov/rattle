@@ -4,19 +4,14 @@
 //! What the checker knows about places in the source, for an editor.
 //! Each line starts with a kind, a file and a half-open range of byte offsets.
 
-use crate::arguments::Arguments;
-use crate::{disk, render, steps};
+use crate::render;
 use body::{Callee, Point, Statement};
-use pool::Pool;
+use driver::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 use syntax::ItemKind;
 
-#[unconfined]
-pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
-    let mut session = steps::open(arguments, pool)?;
-    session.check(pool).map_err(|errors| render::errors(&session, &errors))?;
-
+pub fn methods(session: &Session) -> Result<String, String> {
     // Only use spans in the file the editor has, never those of an expansion.
     let mut methods = HashMap::new();
     let mut functions = Vec::new();
@@ -46,7 +41,7 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     for (id, path) in functions {
         let typed = session
             .try_typed_bodies(id)
-            .map_err(|errors| render::errors(&session, &errors))?;
+            .map_err(|errors| render::errors(session, &errors))?;
         let Some((bodies, None)) = typed else { continue };
         for (_, typed) in bodies.bodies() {
             let body = typed.ranged();
@@ -68,5 +63,5 @@ pub fn run(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
             }
         }
     }
-    disk::write(arguments.output, text.as_bytes())
+    Ok(text)
 }
