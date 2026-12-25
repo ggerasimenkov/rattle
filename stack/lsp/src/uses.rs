@@ -261,7 +261,8 @@ fn item(workspace: &mut Workspace, path: &Path, offset: usize, name: &str, new: 
         more => return Err(format!("`{name}` is declared in {} places, and it is not clear which one is meant", more.len())),
     };
     let home = workspace.source(&target.path).ok_or("the file can't be read")?;
-    let Some(decl) = home.decls.iter().find(|d| d.at == target.at) else {
+    // Lookup can return the declaration itself when the module file is outside the workspace.
+    let Some(decl) = home.decls.iter().find(|d| d.at == target.at && !d.elsewhere) else {
         return Err(format!("`{name}` is a module with a file of its own, which would need a new name too"));
     };
     let refuse = |workspace: &Workspace, path: &Path, source: &Source, at: usize, why: &str| {

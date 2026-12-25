@@ -327,10 +327,6 @@ fn modules_of<'a>(source: &'a Source, file: &'a Path, root: &Path, at: usize) ->
     names
 }
 
-fn in_function(source: &Source, at: usize) -> bool {
-    source.decls.iter().any(|d| d.what == What::Fn && d.whole.contains(&at) && d.at.start != at)
-}
-
 /// Resolve the path before `as`, also used to identify the type of an impl.
 fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) -> Vec<Found> {
     resolve(workspace, path, source, at, None)
@@ -369,7 +365,7 @@ fn resolve(workspace: &mut Workspace, path: &Path, source: &Source, at: usize, t
     let local = if !anchored { source.local_item(part, at) } else { None };
     // An inline module owns its contents even if a file of that name remains on disk.
     let inline = modules.len() == 1 && source.decls.iter().any(|d| {
-        d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0] && !in_function(source, d.at.start)
+        d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0] && !source.in_function(d.at.start, None)
     });
     for near in [true, false] {
         let files = if inline || local.is_some() {
@@ -395,7 +391,8 @@ fn resolve(workspace: &mut Workspace, path: &Path, source: &Source, at: usize, t
                 if !item.whole.contains(&start) {
                     return false;
                 }
-            } else if in_function(source, start) {
+            }
+            if source.in_function(start, local) {
                 return false;
             }
             if anchored {

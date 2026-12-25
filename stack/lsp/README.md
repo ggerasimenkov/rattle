@@ -75,6 +75,7 @@ the place and the reason, as soon as one place is in doubt:
 - a name with several declarations, or one that belongs to a trait;
 - a type parameter, or a name that could also mean one;
 - an import alias or a name reached through one;
+- a module declared with `mod name;`, since renaming it would also require renaming its file;
 - `P { x }`, which is a field and a variable at once, and `"{x}"` in a string;
 - a name that a contract, a proof, a spec, an attribute or a macro's rule has;
 - a name that another crate of the workspace has;

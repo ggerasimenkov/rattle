@@ -79,6 +79,7 @@ pub struct Source {
     imports: Vec<Range<usize>>,
     /// The token after each import's `as` and the tokens of the enclosing block.
     aliases: Vec<(usize, Range<usize>)>,
+    closure_params: Vec<Range<usize>>,
     attributes: Vec<Range<usize>>,
     clauses: Vec<Range<usize>>,
     pairs: Vec<usize>,
@@ -113,17 +114,18 @@ impl Source {
             impls: Vec::new(),
             imports: Vec::new(),
             aliases: Vec::new(),
+            closure_params: Vec::new(),
             attributes: Vec::new(),
         };
         reader.items(0, lexed.tokens.len(), None, 0);
         reader.bindings();
-        let Reader { decls, owners, binds, impls, imports, aliases, attributes, .. } = reader;
+        let Reader { decls, owners, binds, impls, imports, aliases, closure_params, attributes, .. } = reader;
         let places = |tokens: (usize, &usize)| lexed.tokens[tokens.0].start..lexed.tokens[*tokens.1].end;
         let clauses = clauses.iter().enumerate().filter(|(from, to)| from < to).map(places).collect();
         let lines = Lines::new(&text);
         let Lexed { tokens, comments, .. } = lexed;
         let mut source = Source {
-            text, lines, tokens, comments, decls, binds: Vec::new(), owners, impls, imports, aliases, attributes, clauses, pairs,
+            text, lines, tokens, comments, decls, binds: Vec::new(), owners, impls, imports, aliases, closure_params, attributes, clauses, pairs,
         };
         // A capitalized parameter can instead be a constructor pattern. Use
         // the same visibility check as lookup, once all the imports are known.
@@ -178,6 +180,13 @@ impl Source {
             && !d.whole.contains(&self.tokens[local].start))
     }
 
+    /// An import of a block's module can see inside the module, but not
+    /// inside functions declared there. Ignore the function around the block.
+    pub fn in_function(&self, at: usize, within: Option<&Decl>) -> bool {
+        self.decls.iter().any(|d| d.what == What::Fn && d.at.start != at && d.whole.contains(&at)
+            && within.is_none_or(|item| item.whole.contains(&d.at.start)))
+    }
+
     /// Find the first part of an import in the nearest enclosing block.
     pub fn local_item(&self, part: usize, at: usize) -> Option<&Decl> {
         let name = self.word(part)?;
@@ -185,9 +194,7 @@ impl Source {
         items.filter_map(|d| {
             let item = self.tokens.partition_point(|t| t.start < d.at.start);
             let block = self.opening(item)?;
-            if block < at && at < self.pairs[block] && self.same_module(item, at)
-                && self.decls.iter().any(|f| f.what == What::Fn && f.at != d.at && f.whole.contains(&d.at.start))
-            {
+            if block < at && at < self.pairs[block] && self.same_module(item, at) && self.in_function(d.at.start, None) {
                 Some((block, d))
             } else {
                 None
@@ -271,14 +278,22 @@ impl Source {
                 depth += 1;
             } else if depth > 0 && self.is(i, ">") && !(i > 0 && self.is(i - 1, "->")) {
                 depth -= 1;
+                // In `h::<T>() < n` the second angle starts a comparison.
+                ty = depth > 0;
             }
-            i = self.pairs[i].max(i) + 1;
+            // The '=' of an associated type can be inside a nested call.
+            let close = self.pairs[i];
+            i = if i < close && close < end { close + 1 } else { i + 1 };
         }
         depth > 0
     }
 
     /// Not the braces of a block, as in `if a { x }`.
     pub fn in_fields(&self, token: usize) -> bool {
+        // The comma in `|x, y: T|` belongs to the closure, even in a literal.
+        if self.closure_params.iter().any(|args| args.contains(&token)) {
+            return false;
+        }
         let Some(open) = self.opening(token).filter(|&open| self.is(open, "{")) else {
             return false;
         };
@@ -449,6 +464,7 @@ struct Reader<'a> {
     impls: Vec<Impl>,
     imports: Vec<Range<usize>>,
     aliases: Vec<(usize, Range<usize>)>,
+    closure_params: Vec<Range<usize>>,
     attributes: Vec<Range<usize>>,
 }
 
@@ -782,6 +798,9 @@ impl<'a> Reader<'a> {
                 None if self.is(at, "=>") => self.arm(at, open.last().map_or(0, |&o| o + 1), block),
                 None if self.is(at, "|") && self.starts_closure(at) => {
                     let close = self.find(at + 1, block, &["|"]);
+                    if close < block {
+                        self.closure_params.push(at + 1..close);
+                    }
                     let body = close + 1;
                     let end = if self.is(body, "{") { self.pairs[body] } else { self.find(body, block, &[",", ";"]) };
                     self.typed_patterns(at + 1..close, true, body..end);
@@ -805,7 +824,7 @@ impl<'a> Reader<'a> {
         match self.tokens[before].kind {
             // Not the `>` of a type, as in `|x: Vec<u8>|`.
             Kind::Mark(b'>') => before > 0 && self.is(before - 1, "=>"),
-            Kind::Mark(mark) => b"(,={;[}".contains(&mark),
+            Kind::Mark(mark) => b"(,={;[}:".contains(&mark),
             Kind::Word => matches!(self.word(before), Some("move" | "return" | "async" | "static" | "else")),
             _ => false,
         }

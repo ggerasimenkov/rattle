@@ -678,6 +678,9 @@ fn an_import_can_name_an_item_in_its_block() {
     assert_eq!(line_of("fn f() {\n struct B;\n use B as C; let _: <|>C; }"), 2);
     let text = "fn f() { mod a { pub mod b { pub struct B; } } use a::missing::b::B as C; let _: <|>C; }";
     assert!(found(&[("lib.rt", text)]).is_empty());
+    let text = "fn f() {\n mod a { pub struct B;\n fn g() { mod a { pub struct B; } } }
+        use a::B as C; let _: <|>C; }";
+    assert_eq!(line_of(text), 2);
 }
 
 #[test]
@@ -699,7 +702,7 @@ fn the_value_of_a_field_or_an_argument_can_hide_an_import() {
     let head = "mod a { pub struct Record {} }\nuse a::Record as cfg;";
     for expr in [
         "let out: Vec<u8> = cfg", "g(1 < 2, cfg)", "g(a::N < 2, cfg)", "g(h::<u8>(), cfg)",
-        "let _ = &mut cfg", "P { x: cfg }",
+        "g(h::<u8>(1) < 2, cfg)", "let _ = &mut cfg", "P { x: cfg }",
     ] {
         let text = format!("{head}\nfn f(mut <|>cfg: B) {{\n {expr}; }}");
         let files = [("lib.rt", text.as_str())];
@@ -714,6 +717,33 @@ fn the_value_of_a_field_or_an_argument_can_hide_an_import() {
         assert_eq!(line_of(&format!("{head}\nfn f(cfg: B) {{ {item}; }}")), 1, "{item}");
         let text = format!("{head}\nfn f(<|>cfg: B) {{ {}; }}", item.replace("<|>", ""));
         assert!(renamed(&[("lib.rt", &text)], "n").is_err(), "{item}");
+    }
+}
+
+#[test]
+fn a_parameter_rename_leaves_types_in_closures_and_calls_alone() {
+    let head = "mod a { pub struct Record {} }\nuse a::Record as cfg;\nstruct P {}";
+    for expr in ["let _ = |x: u8, y: <|>cfg| x", "P { x: |a, b: <|>cfg| a }", "g(h::<dyn Trait<Item = <|>cfg>>())"] {
+        let text = format!("{head}\nfn f(cfg: u8) -> P {{\n {expr}; P {{}} }}");
+        assert_eq!(line_of(&text), 1, "{expr}");
+        let text = text.replace("<|>", "").replace("f(cfg", "f(<|>cfg");
+        let files = [("lib.rt", text.as_str())];
+        assert_eq!(used(&files), ["lib.rt:4!"], "{expr}");
+        assert!(renamed(&files, "n").is_err(), "{expr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_a_module_cannot_leave_its_file_behind_a_link() {
+    let other = Folder::new(&[("other.rt", "pub fn go() {}")]);
+    let text = "mod helpers; fn f() { helpers::go(); }";
+    let mut editor = Editor::new(&[], &[("lib.rt", text)]);
+    std::os::unix::fs::symlink(other.0.join("other.rt"), editor.folder.0.join("helpers.rt")).unwrap();
+    let uri = editor.folder.uri("lib.rt");
+    for (column, _) in text.match_indices("helpers") {
+        let reply = ask_rename(&mut editor, &uri, column);
+        assert!(reply.contains("-32803") && reply.contains("module with a file"), "{reply}");
     }
 }
 
