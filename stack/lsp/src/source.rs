@@ -75,6 +75,8 @@ pub struct Source {
     pub owners: Vec<(String, Range<usize>)>,
     pub impls: Vec<Impl>,
     imports: Vec<Range<usize>>,
+    /// The token after each import's `as` and the tokens of the enclosing block.
+    aliases: Vec<(usize, Range<usize>)>,
     attributes: Vec<Range<usize>>,
     clauses: Vec<Range<usize>>,
     pairs: Vec<usize>,
@@ -108,16 +110,17 @@ impl Source {
             binds: Vec::new(),
             impls: Vec::new(),
             imports: Vec::new(),
+            aliases: Vec::new(),
             attributes: Vec::new(),
         };
         reader.items(0, lexed.tokens.len(), None, 0);
         reader.variables();
-        let Reader { decls, owners, binds, impls, imports, attributes, .. } = reader;
+        let Reader { decls, owners, binds, impls, imports, aliases, attributes, .. } = reader;
         let places = |tokens: (usize, &usize)| lexed.tokens[tokens.0].start..lexed.tokens[*tokens.1].end;
         let clauses = clauses.iter().enumerate().filter(|(from, to)| from < to).map(places).collect();
         let lines = Lines::new(&text);
         let Lexed { tokens, comments, .. } = lexed;
-        Source { text, lines, tokens, comments, decls, binds, owners, impls, imports, attributes, clauses, pairs }
+        Source { text, lines, tokens, comments, decls, binds, owners, impls, imports, aliases, attributes, clauses, pairs }
     }
 
     /// Whether a place is in a contract, a ghost or a `prove!`, which hold AnTT.
@@ -127,6 +130,17 @@ impl Source {
 
     pub fn in_import(&self, offset: usize) -> bool {
         self.imports.iter().any(|r| r.contains(&offset))
+    }
+
+    /// A use item is visible throughout its block, but not inside a child module.
+    pub fn alias(&self, token: usize) -> Option<usize> {
+        let name = self.word(token)?;
+        let visible = self.aliases.iter().filter(|(local, scope)| {
+            scope.contains(&token) && self.word(*local) == Some(name)
+                && !self.decls.iter().any(|d| d.what == What::Mod && d.whole.contains(&self.tokens[token].start)
+                    && !d.whole.contains(&self.tokens[*local].start))
+        });
+        visible.min_by_key(|(_, scope)| scope.len()).map(|(local, _)| *local)
     }
 
     pub fn in_attribute(&self, offset: usize) -> bool {
@@ -291,6 +305,7 @@ struct Reader<'a> {
     binds: Vec<Bind>,
     impls: Vec<Impl>,
     imports: Vec<Range<usize>>,
+    aliases: Vec<(usize, Range<usize>)>,
     attributes: Vec<Range<usize>>,
 }
 
@@ -399,13 +414,15 @@ impl<'a> Reader<'a> {
         if depth > MAX_DEPTH {
             return;
         }
+        let scope = at..end;
         while at < end {
-            at = self.item(at, end, owner, depth).max(at + 1);
+            at = self.item(at, &scope, owner, depth).max(at + 1);
         }
     }
 
     /// Reads one item, and gives the token after it.
-    fn item(&mut self, first: usize, end: usize, owner: Owner, depth: usize) -> usize {
+    fn item(&mut self, first: usize, scope: &Range<usize>, owner: Owner, depth: usize) -> usize {
+        let end = scope.end;
         let start = self.attributes(first, end);
         let mut at = start;
         if self.word(at) == Some("pub") {
@@ -447,6 +464,13 @@ impl<'a> Reader<'a> {
             Some("use") => {
                 let stop = self.find(name, end, &[";"]);
                 self.imports.push(self.start(at)..self.start(stop));
+                for local in name + 2..stop {
+                    if self.word(local - 1) == Some("as") && self.word(local - 2).is_some()
+                        && self.word(local).is_some_and(|s| s != "_")
+                    {
+                        self.aliases.push((local, scope.clone()));
+                    }
+                }
                 return stop + 1;
             }
             Some("impl") => return self.implementation([first, start, name], end, depth),

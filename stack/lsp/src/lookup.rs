@@ -95,6 +95,10 @@ pub enum Named {
     Variable(usize),
     /// Which of the file's `decls` it declares.
     Declared(usize),
+    /// The local name of a use item, by the token after `as`.
+    Alias(usize),
+    /// The second name of `alias::name`, with the same token as above.
+    ThroughAlias(usize),
     Other(Key),
 }
 
@@ -112,7 +116,7 @@ pub fn token_at(source: &Source, offset: usize) -> Option<(usize, &str)> {
     near.find_map(|i| Some((i, source.word(i).filter(|_| touches(&source.tokens[i]))?)))
 }
 
-/// What a word is, or `None` for a name of AnTT, of a macro's rule or after `as`.
+/// What a word is, or `None` for a name of AnTT or of a macro's rule.
 pub fn named(source: &Source, token: usize) -> Option<Named> {
     let name = source.word(token)?;
     let at = source.tokens[token].start;
@@ -121,8 +125,11 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
     }
     let before = token.checked_sub(1);
     let is_fragment = token >= 3 && source.is(token - 1, ":") && source.is(token - 3, "$");
-    if is_fragment || before.is_some_and(|b| source.is(b, "$") || (source.word(b) == Some("as") && source.in_import(at))) {
+    if is_fragment || before.is_some_and(|b| source.is(b, "$")) {
         return None;
+    }
+    if before.is_some_and(|b| source.word(b) == Some("as")) && source.in_import(at) {
+        return source.alias(token).map(Named::Alias);
     }
     let in_clause = source.in_clause(at);
     if in_clause && is_part(source, token) {
@@ -150,6 +157,18 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
         if let Some((bind, _)) = live.max_by_key(|(_, b)| (b.at.start == at, b.at.start)) {
             return Some(Named::Variable(bind));
         }
+        if reach == Reach::Plain && !in_clause && !source.in_import(at) && !source.in_attribute(at)
+            && let Some(local) = source.alias(token)
+        {
+            return Some(Named::Alias(local));
+        }
+    }
+    // Ask only about the first word of a path. A type parameter can hide an import.
+    if !in_clause && !is_macro && token >= 3 && source.is(token - 2, "::")
+        && !(token >= 5 && source.is(token - 5, "::"))
+        && let Some(Named::Alias(local)) = named(source, token - 3)
+    {
+        return Some(Named::ThroughAlias(local));
     }
     (!in_clause).then_some(Named::Other(Key { reach, is_macro }))
 }
@@ -181,6 +200,17 @@ fn in_group(source: &Source, token: usize) -> Option<Reach> {
 /// Whether these are the braces of `use a::{b, c}`.
 fn starts_group(source: &Source, open: usize) -> bool {
     open >= 3 && source.is(open, "{") && source.is(open - 2, "::") && source.in_import(source.tokens[open].start)
+}
+
+/// The name before `as`. In `use a::{self as b}` it is the name of the group.
+fn original(source: &Source, local: usize) -> usize {
+    let word = local - 2;
+    if source.word(word) == Some("self")
+        && let Some(open) = source.opening(word).filter(|&o| starts_group(source, o))
+    {
+        return open - 3;
+    }
+    word
 }
 
 /// A declaration that a name could mean, wherever that name is.
@@ -231,7 +261,7 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
     let Some((token, name)) = token_at(&source, offset) else {
         return Vec::new();
     };
-    let key = match named(&source, token) {
+    let (name, key) = match named(&source, token) {
         None => return Vec::new(),
         Some(Named::Declared(own)) => return vec![shown(workspace, path, &source, &source.decls[own])],
         Some(Named::Variable(bind)) => {
@@ -240,7 +270,23 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
             let code = line.trim().to_owned();
             return vec![Found { path: path.to_owned(), at: bind.at.clone(), code, docs: String::new() }];
         }
-        Some(Named::Other(key)) => key,
+        Some(Named::Alias(local)) => {
+            let at = original(&source, local);
+            let reach = in_group(&source, at).unwrap_or_else(|| reach(&source, at));
+            (source.word(at).unwrap_or(""), Key { reach, is_macro: false })
+        }
+        Some(Named::ThroughAlias(local)) => {
+            // Look up the import itself first. A namesake in another file
+            // must not supply a member, even when the import was not found.
+            let targets = definitions(workspace, path, source.tokens[local].start);
+            let files = targets.into_iter().map(|t| t.path).collect();
+            let owner = source.word(original(&source, local)).unwrap_or("");
+            let key = Key { reach: Reach::Path(owner.to_owned()), is_macro: false };
+            let mut found = choose(&declared(workspace, files, name), path, &key);
+            found.truncate(MAX_FOUND);
+            return found;
+        }
+        Some(Named::Other(key)) => (name, key),
     };
     let name = own_name(&source, token, name);
     for is_near in [true, false] {

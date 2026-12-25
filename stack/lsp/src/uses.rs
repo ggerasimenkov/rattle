@@ -73,9 +73,14 @@ pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<
     let Some((token, name)) = token_at(&source, offset) else {
         return Vec::new();
     };
-    if let Some(Named::Variable(bind)) = named(&source, token) {
-        let same = tokens(&source, name).filter(|&t| matches!(named(&source, t), Some(Named::Variable(b)) if b == bind));
-        let start = source.binds[bind].at.start;
+    let local = named(&source, token);
+    let declaration = match local {
+        Some(Named::Variable(bind)) => Some(source.binds[bind].at.start),
+        Some(Named::Alias(alias)) => Some(source.tokens[alias].start),
+        _ => None,
+    };
+    if let Some(start) = declaration {
+        let same = tokens(&source, name).filter(|&t| named(&source, t) == local);
         return same.map(|t| place(path, &source, t, source.tokens[t].start == start)).collect();
     }
     let targets = definitions(workspace, path, offset);
@@ -91,7 +96,8 @@ pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<
             let (found, is_declaration) = match named(&source, token) {
                 Some(Named::Declared(decl)) => (vec![shown(finder.workspace, &file, &source, &source.decls[decl])], true),
                 Some(Named::Other(key)) => (finder.definitions(&file, &key), false),
-                Some(Named::Variable(_)) | None => continue,
+                Some(Named::ThroughAlias(_)) => (definitions(finder.workspace, &file, source.tokens[token].start), false),
+                Some(Named::Variable(_) | Named::Alias(_)) | None => continue,
             };
             if found.iter().any(|f| targets.iter().any(|t| (&t.path, &t.at) == (&f.path, &f.at))) {
                 uses.push(place(&file, &source, token, is_declaration));
@@ -141,7 +147,9 @@ pub fn rename(workspace: &mut Workspace, path: &Path, offset: usize, new: Option
     }
     let name = name.to_owned();
     let edits = match named(&source, token) {
-        None => return Err(format!("`{name}` is not a name of the program here")),
+        Some(Named::Alias(local)) if token != local => return Err(format!("`{name}` is an import alias")),
+        Some(Named::ThroughAlias(_)) => return Err(format!("`{name}` is reached through an import alias")),
+        None | Some(Named::Alias(_)) => return Err(format!("`{name}` is not a name of the program here")),
         Some(Named::Variable(bind)) => variable(workspace, path, &source, bind, new)?,
         Some(_) => item(workspace, path, offset, &name, new)?,
     };
@@ -271,7 +279,7 @@ fn item(workspace: &mut Workspace, path: &Path, offset: usize, name: &str, new: 
                     return refuse(finder.workspace, &file, &source, at, TYPE_PARAMETER);
                 }
                 Some(Named::Variable(_) | Named::Declared(_)) => continue,
-                None => return refuse(finder.workspace, &file, &source, at, OTHER_NAME),
+                None | Some(Named::Alias(_) | Named::ThroughAlias(_)) => return refuse(finder.workspace, &file, &source, at, OTHER_NAME),
                 Some(Named::Other(key)) => key,
             };
             if source.in_attribute(at) {

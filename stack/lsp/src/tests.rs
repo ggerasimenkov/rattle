@@ -405,6 +405,58 @@ fn an_item_is_found_by_how_it_is_named() {
 }
 
 #[test]
+fn an_import_alias_leads_to_the_original_declaration() {
+    let part = "/// A point.\npub struct Point;\npub fn run(p: Point) {}\npub mod inner { pub fn read() {} }";
+    let other = "pub struct P; pub fn call() {} pub mod named { pub fn read() {} }
+        pub struct Point; pub mod inner { pub fn read() {} }";
+    for imports in [
+        "use a::Point as P; use a::run as call; use a::inner as named;",
+        "use a::{Point as P, run as call, inner as named};",
+    ] {
+        for (code, target) in [
+            ("fn f(p: <|>P) {}", "pub struct Point"),
+            ("fn f(p: P) { <|>call(p); }", "pub fn run(p: Point)"),
+            ("fn f() { <|>named::read(); }", "pub mod inner"),
+            ("fn f() { named::<|>read(); }", "pub fn read()"),
+        ] {
+            let text = format!("mod a; mod other; {imports} {code}");
+            let files = [("lib.rt", text.as_str()), ("a.rt", part), ("other.rt", other)];
+            let places = found(&files);
+            let [one] = places.as_slice() else { panic!("{text}: {places:?}") };
+            assert!(one.path.ends_with("a.rt"), "{text}: {one:?}");
+            assert_eq!(one.code, target, "{text}");
+            if code.contains("<|>P") {
+                assert_eq!(one.docs, "A point.");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_import_alias_stays_in_its_scope() {
+    for (text, line) in [
+        ("mod a { pub struct B; }\nuse a::B as <|>C;", 1),
+        ("mod a { pub fn run() {} }\nuse a::{self as b};\nfn f() { <|>b::run(); }", 1),
+        ("mod a { pub struct B; }\nfn f() { use a::B as C;\nlet x: <|>C; }", 1),
+        ("struct C;\nfn f() { use a::B as C; }\nfn g(x: <|>C) {}", 1),
+        ("mod a { pub fn run() {} }\nuse a::run as call;\nfn f(call: u8) { <|>call }", 3),
+        ("mod a { pub struct B; }\nuse a::B as C;\nmod b { pub struct C; }\nfn f(x: b::<|>C) {}", 3),
+    ] {
+        assert_eq!(line_of(text), line, "{text}");
+    }
+    assert!(found(&[("lib.rt", "mod a { pub fn run() {} } use a::run as <|>_;")]).is_empty());
+    assert!(found(&[("lib.rt", "mod a { pub struct B; } use a::B as C; mod b { fn f(x: <|>C) {} }")]).is_empty());
+    assert!(found(&[("lib.rt", "mod other { pub struct C; } use missing::B as C; fn f(x: <|>C) {}")]).is_empty());
+    assert!(found(&[("lib.rt", "mod a { pub fn run() {} } use a as T; fn f<T>() { T::<|>run(); }")]).is_empty());
+    assert!(found(&[("lib.rt", "mod io { pub fn read() {} } use std::io as other; fn f() { other::<|>read(); }")]).is_empty());
+    let files = [("lib.rt", "mod a { pub struct B; }\nuse a::B as C;\nfn f(x: <|>C) {}")];
+    assert_eq!(used(&files), ["lib.rt:2!", "lib.rt:3"]);
+    assert!(renamed(&files, "Other").is_err());
+    let call = "mod a { pub fn run() {} }\nuse a as b;\nfn f() { b::<|>run(); }";
+    assert!(renamed(&[("lib.rt", call)], "other").is_err());
+}
+
+#[test]
 fn a_crate_comes_before_the_rest_of_the_workspace() {
     let files = [
         ("a/src/lib.rt", "mod part;\nfn f() { part::<|>go(); }"),
@@ -463,7 +515,8 @@ fn any_text_can_be_read() {
     let text = include_str!("source.rs");
     let odd = "fn f( { let x = ; match { => } } impl for { struct A { x: , } enum B { , | |a| } ) ] } let é = 'a mod";
     // Every start of a text, as when it is typed, and every end.
-    for text in [&text[..4000], odd, "impl<T: Map<A, B>> Wrap<T> { fn f<'a, U>(&self, x: U) where T: Copy {} }"] {
+    let imports = "use a::{self as b, run as go, nested::{Thing as T}}; fn f() { b::run(); go(); }";
+    for text in [&text[..4000], odd, imports, "impl<T: Map<A, B>> Wrap<T> { fn f<'a, U>(&self, x: U) where T: Copy {} }"] {
         for (at, _) in text.char_indices() {
             for part in [&text[..at], &text[at..]] {
                 let source = crate::source::Source::new(part.to_owned());

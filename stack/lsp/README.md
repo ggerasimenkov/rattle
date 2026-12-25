@@ -49,6 +49,10 @@ For a type parameter like `T` in `fn id<T>(x: T) -> T`, it looks in the nearest
 function, impl, trait or type that declares it. Completion offers these parameters
 inside that item.
 
+Go to definition and hover follow `use a::B as C` from `C` to `B`, including
+in grouped imports. For `use a::inner as named`, `named::read` looks for
+`read` in the file that declares `inner`. An import with `as _` binds no name.
+
 ## Rename
 
 A rename changes the text of one crate, so it must not guess. It is refused, with
@@ -57,6 +61,7 @@ the place and the reason, as soon as one place is in doubt:
 - a field or method of a value, as in `p.x`, whose type only the compiler knows;
 - a name with several declarations, or one that belongs to a trait;
 - a type parameter, or a name that could also mean one;
+- an import alias or a name reached through one;
 - `P { x }`, which is a field and a variable at once, and `"{x}"` in a string;
 - a name that a contract, a proof, a spec, an attribute or a macro's rule has;
 - a name that another crate of the workspace has;
@@ -79,8 +84,8 @@ crate after a rename.
 It has no types. `x.len` therefore leads to every field and method `len` of the
 crate, and completion after `x.` offers those of all types; after `self.` and
 `Self::` only the type's own. Items that a macro writes, names renamed with `as`
-and lifetime and const parameters are not found. When the crate has no such
-name, the rest of the workspace is searched. The check needs symbolic links,
+in other files, and lifetime and const parameters are not found. When the crate
+has no such name, the rest of the workspace is searched. The check needs symbolic links,
 so it runs on macOS and Linux only.
 
 For the same reason references show each place that has the name and could mean
