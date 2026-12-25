@@ -122,7 +122,16 @@ impl Source {
         let clauses = clauses.iter().enumerate().filter(|(from, to)| from < to).map(places).collect();
         let lines = Lines::new(&text);
         let Lexed { tokens, comments, .. } = lexed;
-        Source { text, lines, tokens, comments, decls, binds, owners, impls, imports, aliases, attributes, clauses, pairs }
+        let mut source = Source {
+            text, lines, tokens, comments, decls, binds: Vec::new(), owners, impls, imports, aliases, attributes, clauses, pairs,
+        };
+        // A capitalized parameter can instead be a constructor pattern. Use
+        // the same visibility check as lookup, once all the imports are known.
+        source.binds = binds.into_iter().filter(|b| {
+            b.is_type || b.name.starts_with(|c: char| c == '_' || c.is_lowercase())
+                || source.alias(source.tokens.partition_point(|t| t.start < b.at.start)).is_some()
+        }).collect();
+        source
     }
 
     /// Whether a place is in a contract, a ghost or a `prove!`, which hold AnTT.
@@ -138,9 +147,7 @@ impl Source {
     pub fn alias(&self, token: usize) -> Option<usize> {
         let name = self.word(token)?;
         let visible = self.aliases.iter().filter(|(local, scope)| {
-            scope.contains(&token) && self.word(*local) == Some(name)
-                && !self.decls.iter().any(|d| d.what == What::Mod && d.whole.contains(&self.tokens[token].start)
-                    && !d.whole.contains(&self.tokens[*local].start))
+            scope.contains(&token) && self.word(*local) == Some(name) && self.same_module(*local, token)
         });
         let (local, scope) = visible.min_by_key(|(_, scope)| scope.len())?;
         if token == *local {
@@ -166,6 +173,28 @@ impl Source {
         Some(*local)
     }
 
+    fn same_module(&self, local: usize, token: usize) -> bool {
+        !self.decls.iter().any(|d| d.what == What::Mod && d.whole.contains(&self.tokens[token].start)
+            && !d.whole.contains(&self.tokens[local].start))
+    }
+
+    /// Find the first part of an import in the nearest enclosing block.
+    pub fn local_item(&self, part: usize, at: usize) -> Option<&Decl> {
+        let name = self.word(part)?;
+        let items = self.decls.iter().filter(|d| d.name == name && !d.member && (part == at || d.what == What::Mod));
+        items.filter_map(|d| {
+            let item = self.tokens.partition_point(|t| t.start < d.at.start);
+            let block = self.opening(item)?;
+            if block < at && at < self.pairs[block] && self.same_module(item, at)
+                && self.decls.iter().any(|f| f.what == What::Fn && f.at != d.at && f.whole.contains(&d.at.start))
+            {
+                Some((block, d))
+            } else {
+                None
+            }
+        }).max_by_key(|(block, _)| *block).map(|(_, d)| d)
+    }
+
     /// Where an expression can start, even when the value is not called.
     /// Keep `type T = C` and `let _: Option<C>` on the type side.
     pub fn is_value(&self, token: usize) -> bool {
@@ -187,24 +216,31 @@ impl Source {
         let mut start = token;
         while let Some(before) = start.checked_sub(1) {
             if self.is(before, "=") {
-                let mut statement = (0..before).rev().take_while(|&i| !self.is(i, ";") && !self.is(i, "{") && !self.is(i, "}"));
-                return !statement.any(|i| self.word(i) == Some("type") || self.is(i, "<"));
+                let boundary = (0..before).rev().find(|&i| self.is(i, ";") || self.is(i, "{") || self.is(i, "}"));
+                let from = boundary.map_or(0, |i| i + 1);
+                return !(from..before).any(|i| self.word(i) == Some("type")) && !self.in_type_arguments(from, before);
             }
             if self.is(before, "(") || self.is(before, "[") || self.is(before, ",") {
                 let Some(open) = self.opening(start) else { return false };
                 // A comma in `f(g::<A, B>())` need not separate arguments of f.
-                if !(self.is(open, "(") || self.is(open, "[")) || (open..before).any(|i| self.is(i, "<")) {
+                if !(self.is(open, "(") || self.is(open, "[")) || self.in_type_arguments(open + 1, before) {
                     return false;
                 }
                 if open > 0 && self.word(open - 1).is_some_and(|s| !KEYWORDS.contains(&s) && s.starts_with(char::is_lowercase)) {
                     return true;
                 }
                 start = open;
+            } else if self.word(before) == Some("mut") && before > 0 && self.is(before - 1, "&") {
+                start = before;
             } else if self.is(before, "&") {
                 if before > 0 && self.word(before - 1).is_some_and(|s| !KEYWORDS.contains(&s)) {
                     return true;
                 }
                 start = before;
+            } else if self.is(before, ":") && before >= 2 && (self.is(before - 2, "{") || self.is(before - 2, ",")) {
+                // A field declaration has a type here. A literal has a value.
+                return self.in_fields(before)
+                    && !self.decls.iter().any(|d| d.what == What::Field && d.at.start == self.tokens[before - 1].start);
             } else {
                 return matches!(self.tokens[before].kind, Kind::Mark(b'{' | b';' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'|' | b'!'))
                     || (before > 0 && (self.is(before - 1, "=>") || self.is(before - 1, "..")))
@@ -212,6 +248,42 @@ impl Source {
             }
         }
         false
+    }
+
+    /// Distinguish an open list of types from a comparison or a finished
+    /// annotation. In a call a type can follow `::`, a colon or a cast.
+    fn in_type_arguments(&self, mut i: usize, end: usize) -> bool {
+        let mut depth = 0;
+        let mut ty = self.is(end, "=");
+        while i < end {
+            if self.is(i, "::") {
+                // In `a::N < 2` the comparison comes after a path.
+                i += 2;
+                ty = ty || self.is(i, "<");
+                continue;
+            }
+            if self.word(i) == Some("as") || self.is(i, ":") {
+                ty = true;
+            } else if self.is(i, ",") && depth == 0 {
+                ty = false;
+            } else if self.is(i, "<") && (ty || (i > 0 && (self.is(i - 1, "(") || self.is(i - 1, ",")))) {
+                ty = true;
+                depth += 1;
+            } else if depth > 0 && self.is(i, ">") && !(i > 0 && self.is(i - 1, "->")) {
+                depth -= 1;
+            }
+            i = self.pairs[i].max(i) + 1;
+        }
+        depth > 0
+    }
+
+    /// Not the braces of a block, as in `if a { x }`.
+    pub fn in_fields(&self, token: usize) -> bool {
+        let Some(open) = self.opening(token).filter(|&open| self.is(open, "{")) else {
+            return false;
+        };
+        let of = open.checked_sub(1).and_then(|before| self.word(before));
+        of.is_some_and(|of| of.starts_with(char::is_uppercase)) || (open > 0 && self.is(open - 1, ">"))
     }
 
     pub fn in_attribute(&self, offset: usize) -> bool {
@@ -828,9 +900,7 @@ impl<'a> Reader<'a> {
             let is_call = next < tokens.end && (self.is(next, "(") || self.is(next, "{") || self.is(next, "!"));
             // Of `Point { x: across }`, only `across`.
             let is_field = next < tokens.end && self.is(next, ":");
-            let parameter = !small && tokens.len() == 1 && self.is(next, ":") && self.aliases.iter().any(|(local, scope)| {
-                scope.contains(&at) && self.word(*local) == Some(name)
-            });
+            let parameter = !small && tokens.len() == 1 && self.is(next, ":");
             if (!small && !parameter) || name == "_" || KEYWORDS.contains(&name) || is_path || is_call || is_field {
                 continue;
             }

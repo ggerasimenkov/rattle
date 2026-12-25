@@ -185,12 +185,7 @@ pub fn is_shorthand(source: &Source, token: usize) -> bool {
     if !starts || !(source.is(token + 1, ",") || source.is(token + 1, "}")) {
         return false;
     }
-    let Some(open) = source.opening(token).filter(|&open| source.is(open, "{")) else {
-        return false;
-    };
-    // Not the braces of a block, as in `if a { x }`.
-    let of = open.checked_sub(1).and_then(|before| source.word(before));
-    of.is_some_and(|of| of.starts_with(char::is_uppercase)) || (open > 0 && source.is(open - 1, ">"))
+    source.in_fields(token)
 }
 
 /// A later predicate in a where clause looks like a field label: `, T: Bound`.
@@ -338,6 +333,10 @@ fn in_function(source: &Source, at: usize) -> bool {
 
 /// Resolve the path before `as`, also used to identify the type of an impl.
 fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) -> Vec<Found> {
+    resolve(workspace, path, source, at, None)
+}
+
+fn resolve(workspace: &mut Workspace, path: &Path, source: &Source, at: usize, target: Option<&Path>) -> Vec<Found> {
     let reach = in_group(source, at).unwrap_or_else(|| reach(source, at));
     let key = Key { reach, is_macro: false };
     let root = workspace.crate_folder(path);
@@ -366,14 +365,37 @@ fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) 
         let Some(parent) = here.get(up..) else { return Vec::new() };
         modules.extend_from_slice(parent);
     }
+    // A block item can hide one of the crate's items.
+    let local = if !anchored { source.local_item(part, at) } else { None };
     // An inline module owns its contents even if a file of that name remains on disk.
     let inline = modules.len() == 1 && source.decls.iter().any(|d| {
         d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0] && !in_function(source, d.at.start)
     });
     for near in [true, false] {
-        let files = if inline { vec![path.to_owned()] } else if near { workspace.crate_of(path) } else { workspace.files() };
+        let files = if inline || local.is_some() {
+            vec![path.to_owned()]
+        } else if let Some(target) = target {
+            // For an impl we already know the file of the type we are
+            // testing. Only a plain name in the impl's file can hide it.
+            if key.reach == Reach::Plain && path != target {
+                vec![path.to_owned(), target.to_owned()]
+            } else {
+                vec![target.to_owned()]
+            }
+        } else if near {
+            workspace.crate_of(path)
+        } else {
+            workspace.files()
+        };
         let items = declared_in(workspace, files, source.word(at).unwrap_or(""), |source, file, start| {
-            if in_function(source, start) {
+            if let Some(item) = local {
+                if part == at {
+                    return item.at.start == start;
+                }
+                if !item.whole.contains(&start) {
+                    return false;
+                }
+            } else if in_function(source, start) {
                 return false;
             }
             if anchored {
@@ -382,7 +404,7 @@ fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) 
             modules.len() <= 1 || modules_of(source, file, &root, start).starts_with(&modules)
         });
         let mut targets = choose(&items, path, &key);
-        if anchored || inline || !targets.is_empty() {
+        if anchored || inline || local.is_some() || target.is_some() || !targets.is_empty() {
             targets.truncate(MAX_FOUND);
             return targets;
         }
@@ -446,7 +468,7 @@ fn member_of(workspace: &mut Workspace, d: &Declared, target: &Found, ty: &Decl)
     let Some(at) = block.ty else { return false };
     let qualified = at >= 2 && source.is(at - 2, "::");
     if !qualified && let Some(local) = source.alias(at) {
-        return imported(workspace, &d.file, &source, original(&source, local)).contains(target);
+        return resolve(workspace, &d.file, &source, original(&source, local), Some(&target.path)).contains(target);
     }
     if owner.as_ref() != Some(&ty.name) {
         return false;
@@ -454,7 +476,7 @@ fn member_of(workspace: &mut Workspace, d: &Declared, target: &Found, ty: &Decl)
     if !qualified && d.file == target.path {
         return source.owner_at(block.head.start) == ty.owner.as_deref();
     }
-    imported(workspace, &d.file, &source, at).contains(target)
+    resolve(workspace, &d.file, &source, at, Some(&target.path)).contains(target)
 }
 
 /// The name itself, or the type's for `Self`.

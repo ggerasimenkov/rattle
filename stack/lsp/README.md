@@ -54,13 +54,15 @@ in nested groups and blocks. For `use a::inner as named`, `named::read`
 looks for `read` in the imported module. An imported type can have an
 `impl` elsewhere in the crate, even under a different alias. Paths that
 start with `crate`, `self` or `super` use the module where the import is
-written. An import with `as _` binds no name.
+written. An unqualified import can start at a module declared in the same
+block. An import with `as _` binds no name.
 
 A value can share a name with an imported type. For example, after
 `use a::Record as C`, `let handler = C` can refer to a function `C` while
 `let x: C` still names the type. After `use a::inner as cfg`, a parameter
-named `cfg` takes precedence in `if cfg.enabled` and `send(1, cfg)`, while
-`cfg::read()` still uses the module. A local rename is refused if the same
+named `cfg` takes precedence in `if cfg.enabled`, `send(1, cfg)`, `&mut cfg`
+and `Options { value: cfg }`, while `cfg::read()` still uses the module.
+A local rename is refused if the same
 spelling could also refer to the import in that function, including in a
 macro argument.
 
