@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,9 @@ const MAX_LOGGED: usize = 2000;
 
 /// The most declarations that hover shows for one name.
 const MAX_HOVERS: usize = 3;
+
+/// Bound the number of open-document snapshots waiting for one worker.
+const MAX_SEARCHES: usize = 16;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -128,8 +131,13 @@ impl Server {
                 if !self.has_root {
                     return vec![reply(id, Value::Array(Vec::new()))];
                 }
-                self.searches.start(&self.workspace, id, query);
-                Vec::new()
+                self.searches.start(&self.workspace, id, query)
+            }
+            (Some("shutdown"), Some(id)) if self.state == State::Ready => {
+                self.state = State::ShutDown;
+                let mut answers = self.searches.finish(REQUEST_CANCELLED, "search cancelled");
+                answers.push(reply(id, Value::Null));
+                answers
             }
             (Some("$/cancelRequest"), None) => self.searches.cancel(asked.get("id")),
             (Some(method), Some(id)) => vec![match self.request(method, asked) {
@@ -167,11 +175,6 @@ impl Server {
             }
             (State::New, _) => Err((NOT_INITIALIZED, "`initialize` comes first".to_owned())),
             (State::ShutDown | State::Ended(_), _) => Err((INVALID_REQUEST, "the server is shut down".to_owned())),
-            (State::Ready, "shutdown") => {
-                self.searches.pending.clear();
-                self.state = State::ShutDown;
-                Ok(Value::Null)
-            }
             (State::Ready, "textDocument/hover") => Ok(self.hover(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/definition") => Ok(self.definition(asked).unwrap_or(Value::Null)),
             (State::Ready, "textDocument/completion") => Ok(self.completion(asked).unwrap_or(Value::Null)),
@@ -478,7 +481,7 @@ impl Server {
 /// as they were when each request arrived, without copying their source text.
 #[derive(Default)]
 struct Searches {
-    worker: Option<mpsc::Sender<Search>>,
+    worker: Option<mpsc::SyncSender<Search>>,
     pending: Vec<Pending>,
 }
 
@@ -491,6 +494,7 @@ struct Search {
 
 struct Pending {
     id: Value,
+    job: Option<Search>,
     answer: mpsc::Receiver<Value>,
     cancelled: Arc<AtomicBool>,
 }
@@ -502,10 +506,13 @@ impl Drop for Pending {
 }
 
 impl Searches {
-    fn start(&mut self, workspace: &Workspace, id: &Value, query: &str) {
-        let worker = self.worker.get_or_insert_with(|| {
+    fn start(&mut self, workspace: &Workspace, id: &Value, query: &str) -> Vec<Value> {
+        if self.pending.len() >= MAX_SEARCHES {
+            return vec![refusal(id, REQUEST_FAILED, "too many pending searches")];
+        }
+        self.worker.get_or_insert_with(|| {
             let root = workspace.root.clone();
-            let (send, jobs) = mpsc::channel::<Search>();
+            let (send, jobs) = mpsc::sync_channel::<Search>(1);
             thread::spawn(move || {
                 let mut files = Workspace::default();
                 files.root = root;
@@ -524,10 +531,13 @@ impl Searches {
         let (answer, receive) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let job = Search { query: query.to_owned(), open: workspace.open.clone(), answer, cancelled: Arc::clone(&cancelled) };
-        if worker.send(job).is_err() {
-            self.worker = None;
-        }
-        self.pending.push(Pending { id: id.clone(), answer: receive, cancelled });
+        self.pending.push(Pending { id: id.clone(), job: Some(job), answer: receive, cancelled });
+        Vec::new()
+    }
+
+    fn finish(&mut self, code: i32, why: &str) -> Vec<Value> {
+        self.worker = None;
+        self.pending.drain(..).map(|p| refusal(&p.id, code, why)).collect()
     }
 
     fn cancel(&mut self, id: Option<&Value>) -> Vec<Value> {
@@ -538,6 +548,20 @@ impl Searches {
     }
 
     fn answers(&mut self) -> Vec<Value> {
+        // Keep waiting jobs here so cancellation drops their snapshots.
+        // Never wait for a busy worker on the editor's thread.
+        let Some(worker) = &self.worker else { return Vec::new() };
+        for pending in &mut self.pending {
+            let Some(job) = pending.job.take() else { continue };
+            match worker.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(job)) => {
+                    pending.job = Some(job);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return self.finish(REQUEST_FAILED, "search stopped"),
+            }
+        }
         let mut answers = Vec::new();
         self.pending.retain(|p| {
             answers.push(match p.answer.try_recv() {

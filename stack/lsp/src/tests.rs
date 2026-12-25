@@ -1,6 +1,7 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,6 +15,7 @@ use crate::lexer::{lex, Kind};
 use crate::lookup::{completions, definitions, Found};
 use crate::place::{path_of, uri_of, Lines};
 use crate::report::{problems, Place};
+#[cfg(unix)]
 use crate::shadow::Shadow;
 use crate::source::Source;
 use crate::symbols::{symbols, Symbol};
@@ -596,6 +598,7 @@ impl Editor {
     }
 
     /// Starts the check that is due.
+    #[cfg(unix)]
     fn start(&mut self) {
         assert_eq!(self.server.tick(self.now), [], "nothing starts before the pause");
         self.now += PAUSE + Duration::from_secs(1);
@@ -603,6 +606,7 @@ impl Editor {
     }
 
     /// What the check that is due led to, as text.
+    #[cfg(unix)]
     fn check(&mut self) -> Vec<String> {
         self.now += PAUSE + Duration::from_secs(1);
         self.wait().iter().map(json::encode).collect()
@@ -730,6 +734,72 @@ fn workspace_search_can_be_cancelled_while_the_editor_keeps_working() {
     assert!(json::encode(&kept[0]).contains("first"));
     let next = editor.ask("workspace/symbol", r#"{"query":""}"#);
     assert!(next.contains("second") && !next.contains("first"), "{next}");
+}
+
+#[test]
+fn a_search_checks_the_open_file_even_when_its_name_is_reused() {
+    let folder = Folder::new(&[("a.rt", "fn old() {}")]);
+    let name = folder.0.join("a.rt");
+    let moved = folder.0.join("moved.rt");
+    let file = crate::workspace::open_for_search(&name).unwrap();
+    fs::rename(&name, &moved).unwrap();
+    fs::write(&name, "fn new() {}").unwrap();
+    assert_eq!(crate::workspace::opened_path(&file), Some(moved));
+}
+
+#[test]
+fn shutdown_answers_each_pending_search_once() {
+    let mut editor = Editor::new(&[], &[]);
+    let server = &mut editor.server;
+    for id in ["1", "2"] {
+        let query = format!(r#"{{"id":{id},"method":"workspace/symbol","params":{{"query":"x"}}}}"#);
+        assert!(server.read(query.as_bytes()).is_empty());
+    }
+    let answers = server.read(br#"{"id":"end","method":"shutdown"}"#);
+    assert_eq!(answers.len(), 3);
+    for (answer, id) in answers.iter().zip([1.0, 2.0]) {
+        assert_eq!(answer.get("id"), Some(&Value::Number(id)));
+        assert!(json::encode(answer).contains("-32800"));
+    }
+    assert_eq!(answers[2].get("id").unwrap().as_str(), Some("end"));
+    assert_eq!(answers[2].get("result"), Some(&Value::Null));
+    assert!(server.read(br#"{"method":"$/cancelRequest","params":{"id":1}}"#).is_empty());
+    assert!(server.tick(Instant::now()).is_empty());
+}
+
+#[test]
+fn workspace_search_limits_waiting_snapshots_and_reuses_cancelled_slots() {
+    let mut editor = Editor::new(&[], &[]);
+    editor.open("a.rt", "fn first() {}");
+    let search = |id| format!(r#"{{"id":{id},"method":"workspace/symbol","params":{{"query":""}}}}"#);
+    // No tick between these messages, even if the worker has finished.
+    for id in 0..16 {
+        assert!(editor.server.read(search(id).as_bytes()).is_empty());
+    }
+    let full = editor.server.read(search(16).as_bytes());
+    assert_eq!(full.len(), 1);
+    assert_eq!(full[0].get("id"), Some(&Value::Number(16.0)));
+    assert!(json::encode(&full[0]).contains("-32803"));
+    let cancel = br#"{"method":"$/cancelRequest","params":{"id":0}}"#;
+    let cancelled = editor.server.read(cancel);
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].get("id"), Some(&Value::Number(0.0)));
+    assert!(editor.server.read(search(17).as_bytes()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_search_result_does_not_wait_for_a_pipe_writer() {
+    let folder = Folder::new(&[]);
+    let path = folder.0.join("pipe.rt");
+    assert!(process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    // A pipe can take the place of a regular file after its metadata was checked.
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let file = crate::workspace::open_for_search(&path).unwrap();
+        send.send(file.metadata().unwrap().is_file()).unwrap();
+    });
+    assert_eq!(receive.recv_timeout(Duration::from_secs(10)), Ok(false));
 }
 
 #[cfg(unix)]

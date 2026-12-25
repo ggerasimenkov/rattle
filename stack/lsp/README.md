@@ -101,6 +101,15 @@ symbol, if any, so you can tell two methods apart.
 Search runs in the background on the open documents as they were when
 you asked. The server still handles edits and other requests while it reads
 the folder. Send `$/cancelRequest` to stop a search between files.
+The server accepts up to 16 outstanding searches. Further requests get
+`RequestFailed` (−32803). Cancellation and shutdown answer outstanding
+searches with `RequestCancelled` (−32800).
+
+Before reading a closed file or using its cached symbols, the server asks
+the OS for the path of the open file. It skips the file if the path is
+unavailable or differs from the one expected in the folder. On Linux this
+needs `/proc/self/fd`. On Unix the server opens the file in nonblocking
+mode so a named pipe cannot leave it waiting for a writer.
 
 ## Use it in an editor
 

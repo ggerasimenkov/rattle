@@ -54,19 +54,53 @@ fn stamp(about: &fs::Metadata) -> Option<Stamp> {
     (about.is_file() && about.len() <= MAX_FILE).then(|| (about.modified().ok(), about.len()))
 }
 
+/// A pipe can replace a regular file between the metadata check and open.
+pub(crate) fn open_for_search(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK differs between the Unix ABIs.
+        let nonblock = if !cfg!(any(target_os = "linux", target_os = "android")) {
+            4 // macOS and the BSDs
+        } else if cfg!(any(target_arch = "mips", target_arch = "mips64",
+                           target_arch = "mips32r6", target_arch = "mips64r6")) {
+            0x80
+        } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+            0x4000
+        } else {
+            0x800
+        };
+        options.custom_flags(nonblock);
+    }
+    options.read(true).open(path)
+}
+
+/// Ask about the handle. The path used to open it may already point elsewhere.
+pub(crate) fn opened_path(file: &fs::File) -> Option<PathBuf> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::fd::AsRawFd;
+        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        foreign::path::of_file(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// Check the file we will read, even if a folder changed since the walk.
 fn open_source(path: &Path, expected: &Path) -> Option<(fs::File, Stamp)> {
     let before = path.symlink_metadata().ok()?;
     stamp(&before)?;
-    let file = fs::File::open(path).ok()?;
+    let file = open_for_search(path).ok()?;
     let about = file.metadata().ok()?;
-    #[cfg(target_os = "linux")]
-    let opened = {
-        use std::os::fd::AsRawFd;
-        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?
-    };
-    #[cfg(not(target_os = "linux"))]
-    let opened = path.canonicalize().ok()?;
+    let opened = opened_path(&file)?;
     if opened != expected {
         return None;
     }
