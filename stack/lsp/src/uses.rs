@@ -87,19 +87,28 @@ pub fn references(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec<
     let name = own_name(&source, token, name).to_owned();
     let files = scope(workspace, &targets, &name);
     let mut finder = Finder { workspace, name: name.clone(), near: HashMap::new(), far: None };
+    let matches = |found: &Found| targets.iter().any(|t| (&t.path, &t.at) == (&found.path, &found.at));
     let mut uses = Vec::new();
     for file in files {
         let Some(source) = finder.workspace.source(&file) else {
             continue;
         };
+        // The member name is fixed for this request. Within a file, the
+        // token of the import distinguishes aliases even in nested scopes.
+        let mut aliases = HashMap::new();
         for token in tokens(&source, &name) {
             let (found, is_declaration) = match named(&source, token) {
-                Some(Named::Declared(decl)) => (vec![shown(finder.workspace, &file, &source, &source.decls[decl])], true),
-                Some(Named::Other(key)) => (finder.definitions(&file, &key), false),
-                Some(Named::ThroughAlias(_)) => (definitions(finder.workspace, &file, source.tokens[token].start), false),
+                Some(Named::Declared(decl)) => (matches(&shown(finder.workspace, &file, &source, &source.decls[decl])), true),
+                Some(Named::Other(key)) => (finder.definitions(&file, &key).iter().any(matches), false),
+                Some(Named::ThroughAlias(local)) => {
+                    let same = aliases.entry(local).or_insert_with(|| {
+                        definitions(finder.workspace, &file, source.tokens[token].start).iter().any(matches)
+                    });
+                    (*same, false)
+                }
                 Some(Named::Variable(_) | Named::Alias(_)) | None => continue,
             };
-            if found.iter().any(|f| targets.iter().any(|t| (&t.path, &t.at) == (&f.path, &f.at))) {
+            if found {
                 uses.push(place(&file, &source, token, is_declaration));
             }
         }
@@ -196,6 +205,7 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
     if let Some(twin) = source.binds.iter().find(|b| b.name == name && b.at != own.at && b.live == own.live) {
         return refuse(workspace, twin.at.start, "a second pattern has it for the same code");
     }
+    let mut checked = None;
     let mut edits = Vec::new();
     for token in (0..source.tokens.len()).filter(|&t| around.contains(&source.tokens[t].start)) {
         let at = source.tokens[token].start;
@@ -211,8 +221,14 @@ fn variable(workspace: &mut Workspace, path: &Path, source: &Source, bind: usize
         match named(source, token) {
             Some(Named::Variable(of)) if of == bind => {
                 // A value and an imported type can have the same name.
-                if source.alias(token).is_some() {
-                    return refuse(workspace, at, OTHER_NAME);
+                if let Some(local) = source.alias(token) {
+                    if source.in_attribute(at) || source.in_import(at) || source.in_clause(at) {
+                        return refuse(workspace, at, OTHER_NAME);
+                    }
+                    if checked != Some(local) && !crate::lookup::imports_only_type(workspace, path, source, local) {
+                        return refuse(workspace, at, OTHER_NAME);
+                    }
+                    checked = Some(local);
                 }
                 if is_shorthand(source, token) {
                     return refuse(workspace, at, FIELD_TOO);

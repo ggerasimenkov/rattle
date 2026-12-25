@@ -146,8 +146,8 @@ impl Source {
         if token == *local {
             return Some(*local);
         }
-        // A nearer item can hide the import. In the same block a function
-        // and a type can share a name: only the call names the function.
+        // A nearer item can hide the import. In the same block a value
+        // and a type can share a name.
         for item in self.decls.iter().filter(|d| !d.member && d.name == name && d.what != What::Macro) {
             let at = self.tokens.partition_point(|t| t.start < item.at.start);
             let open = self.opening(at);
@@ -156,7 +156,7 @@ impl Source {
                 continue;
             }
             if matches!(item.what, What::Fn | What::Const | What::Static) {
-                if self.is(token + 1, "(") {
+                if self.is_value(token) {
                     return None;
                 }
             } else if from > scope.start {
@@ -164,6 +164,26 @@ impl Source {
             }
         }
         Some(*local)
+    }
+
+    /// Where an expression can start, even when the value is not called.
+    /// Keep `type T = C` and `let _: Option<C>` on the type side.
+    pub fn is_value(&self, token: usize) -> bool {
+        if self.is(token + 1, "{") || self.is(token + 1, "::") {
+            return false;
+        }
+        if self.is(token + 1, "(") {
+            return true;
+        }
+        let Some(before) = token.checked_sub(1) else { return false };
+        if self.is(before, "=") {
+            let mut statement = (0..before).rev().take_while(|&i| !self.is(i, ";") && !self.is(i, "{") && !self.is(i, "}"));
+            return !statement.any(|i| self.word(i) == Some("type") || self.is(i, "<"));
+        }
+        if self.is(before, "(") && before > 0 {
+            return self.word(before - 1).is_some_and(|s| !KEYWORDS.contains(&s) && s.starts_with(char::is_lowercase));
+        }
+        self.is(before, "{") || self.is(before, ";") || self.word(before) == Some("return")
     }
 
     pub fn in_attribute(&self, offset: usize) -> bool {
@@ -621,6 +641,7 @@ impl<'a> Reader<'a> {
     /// Finds variables and imports, including in blocks skipped by items.
     fn bindings(&mut self) {
         let mut open: Vec<usize> = Vec::new();
+        let mut functions = Vec::new();
         let mut next = 0;
         while next < self.tokens.len() {
             let at = next;
@@ -634,7 +655,7 @@ impl<'a> Reader<'a> {
             }
             let block = open.last().map_or(self.tokens.len(), |&o| self.pairs[o]);
             match self.word(at) {
-                Some("use") if !self.is(at + 1, "<") => {
+                Some("use") if !self.is(at + 1, "<") && !self.text[..self.start(at)].ends_with("r#") => {
                     let stop = self.find(at + 1, block, &[";"]);
                     self.imports.push(self.start(at)..self.start(stop));
                     let scope = open.last().map_or(0, |&o| o + 1)..block;
@@ -656,7 +677,7 @@ impl<'a> Reader<'a> {
                         self.pattern(at + 1..inside, stop..self.pairs[stop]);
                     }
                 }
-                Some("fn") => self.parameters(at + 1, block),
+                Some("fn") => functions.push((at + 1, block)),
                 Some(_) => {}
                 None if self.is(at, "=>") => self.arm(at, open.last().map_or(0, |&o| o + 1), block),
                 None if self.is(at, "|") && self.starts_closure(at) => {
@@ -670,6 +691,10 @@ impl<'a> Reader<'a> {
             if self.pairs[at] > at {
                 open.push(at);
             }
+        }
+        // A parameter can share an alias declared later in the file.
+        for (at, block) in functions {
+            self.parameters(at, block);
         }
     }
 
@@ -775,7 +800,10 @@ impl<'a> Reader<'a> {
             let is_call = next < tokens.end && (self.is(next, "(") || self.is(next, "{") || self.is(next, "!"));
             // Of `Point { x: across }`, only `across`.
             let is_field = next < tokens.end && self.is(next, ":");
-            if !small || name == "_" || KEYWORDS.contains(&name) || is_path || is_call || is_field {
+            let parameter = !small && tokens.len() == 1 && self.is(next, ":") && self.aliases.iter().any(|(local, scope)| {
+                scope.contains(&at) && self.word(*local) == Some(name)
+            });
+            if (!small && !parameter) || name == "_" || KEYWORDS.contains(&name) || is_path || is_call || is_field {
                 continue;
             }
             let place = self.tokens[at].start..self.tokens[at].end;

@@ -149,20 +149,23 @@ pub fn named(source: &Source, token: usize) -> Option<Named> {
     let is_macro = source.is(token + 1, "!") && !source.is(token + 1, "!=");
     let is_path = source.is(token + 1, "::");
     if (reach == Reach::Plain || in_clause || is_label) && !is_macro {
+        let alias = if reach == Reach::Plain && !in_clause && !source.in_import(at) && !source.in_attribute(at) {
+            source.alias(token)
+        } else {
+            None
+        };
         let live = source.binds.iter().enumerate();
         let live = live.filter(|(_, b)| b.name == name && (b.at.start == at || b.live.contains(&at)));
         let live = live.filter(|(_, b)| if b.is_type {
             !in_clause && !source.in_import(at) && !source.in_attribute(at) && (!is_label || in_where(source, token))
         } else {
-            !is_path && !is_label
+            !is_path && !is_label && (b.at.start == at || alias.is_none() || source.is_value(token))
         });
         // The variable itself, if this is where it starts, or else the last one before.
         if let Some((bind, _)) = live.max_by_key(|(_, b)| (b.at.start == at, b.at.start)) {
             return Some(Named::Variable(bind));
         }
-        if reach == Reach::Plain && !in_clause && !source.in_import(at) && !source.in_attribute(at)
-            && let Some(local) = source.alias(token)
-        {
+        if let Some(local) = alias {
             return Some(Named::Alias(local));
         }
     }
@@ -225,17 +228,19 @@ pub struct Declared {
 
 /// Every declaration of a name in some files.
 pub fn declared(workspace: &mut Workspace, files: Vec<PathBuf>, name: &str) -> Vec<Declared> {
-    declared_in(workspace, files, name, &[])
+    declared_in(workspace, files, name, |_, _, _| true)
 }
 
-fn declared_in(workspace: &mut Workspace, files: Vec<PathBuf>, name: &str, modules: &[&str]) -> Vec<Declared> {
+fn declared_in(
+    workspace: &mut Workspace, files: Vec<PathBuf>, name: &str, accepts: impl Fn(&Source, &Path, usize) -> bool,
+) -> Vec<Declared> {
     let mut all = Vec::new();
     for file in files {
         let Some(source) = workspace.source(&file) else {
             continue;
         };
         for decl in source.decls.iter().filter(|d| d.name == name) {
-            if modules.len() > 1 && !in_modules(&source, &file, decl.at.start, modules) {
+            if !accepts(&source, &file, decl.at.start) {
                 continue;
             }
             let found = shown(workspace, &file, &source, decl);
@@ -298,43 +303,86 @@ pub fn definitions(workspace: &mut Workspace, path: &Path, offset: usize) -> Vec
     Vec::new()
 }
 
-/// The immediate owner alone cannot distinguish `a::{nested::{T}}` from
-/// `b::{nested::{T}}`. Check the enclosing modules from the inside out.
-fn in_modules(source: &Source, file: &Path, at: usize, modules: &[&str]) -> bool {
+/// The modules from the inside out. Both `a.rt` and `a/mod.rt` name `a`.
+fn modules_of<'a>(source: &'a Source, file: &'a Path, root: &Path, at: usize) -> Vec<&'a str> {
     let inside = source.decls.iter().rev().filter(|d| d.what == What::Mod && d.whole.contains(&at) && d.at.start != at);
-    let folder = if file.file_stem().is_some_and(|s| s == "mod") { file.parent().unwrap_or(file) } else { file };
-    let outside = folder.ancestors().skip(1).filter_map(|p| p.file_name()?.to_str());
-    let mut names = inside.map(|d| d.name.as_str()).chain(module_name(file)).chain(outside);
-    modules.iter().all(|&m| names.next() == Some(m))
+    let mut names: Vec<_> = inside.map(|d| d.name.as_str()).collect();
+    if let Some(stem) = file.file_stem().and_then(|s| s.to_str())
+        && !matches!(stem, "lib" | "main" | "mod")
+    {
+        names.push(stem);
+    }
+    if let Some(folder) = file.parent().and_then(|p| p.strip_prefix(root).ok()) {
+        names.extend(folder.iter().rev().filter_map(|s| s.to_str()));
+    }
+    names
+}
+
+fn in_function(source: &Source, at: usize) -> bool {
+    source.decls.iter().any(|d| d.what == What::Fn && d.whole.contains(&at) && d.at.start != at)
 }
 
 /// Resolve the path before `as`, also used to identify the type of an impl.
 fn imported(workspace: &mut Workspace, path: &Path, source: &Source, at: usize) -> Vec<Found> {
     let reach = in_group(source, at).unwrap_or_else(|| reach(source, at));
     let key = Key { reach, is_macro: false };
+    let root = workspace.crate_folder(path);
     let mut modules = Vec::new();
     let mut part = at;
+    let mut anchored = false;
     while let Some(before) = prefix(source, part) {
-        match source.word(before) {
-            None | Some("crate" | "self" | "super") => break,
-            Some(word) => modules.push(word),
-        }
         part = before;
+        match source.word(part) {
+            Some("crate" | "self" | "super") => {
+                anchored = true;
+                break;
+            }
+            Some(word) => modules.push(word),
+            None => break,
+        }
+    }
+    if anchored && source.word(part) != Some("crate") {
+        let here = modules_of(source, path, &root, source.tokens[at].start);
+        let mut up = 0;
+        while source.word(part) == Some("super") {
+            up += 1;
+            let Some(before) = prefix(source, part) else { break };
+            part = before;
+        }
+        let Some(parent) = here.get(up..) else { return Vec::new() };
+        modules.extend_from_slice(parent);
     }
     // An inline module owns its contents even if a file of that name remains on disk.
     let inline = modules.len() == 1 && source.decls.iter().any(|d| {
-        d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0]
+        d.what == What::Mod && d.owner.is_none() && !d.elsewhere && d.name == modules[0] && !in_function(source, d.at.start)
     });
     for near in [true, false] {
         let files = if inline { vec![path.to_owned()] } else if near { workspace.crate_of(path) } else { workspace.files() };
-        let items = declared_in(workspace, files, source.word(at).unwrap_or(""), &modules);
+        let items = declared_in(workspace, files, source.word(at).unwrap_or(""), |source, file, start| {
+            if in_function(source, start) {
+                return false;
+            }
+            if anchored {
+                return modules_of(source, file, &root, start) == modules;
+            }
+            modules.len() <= 1 || modules_of(source, file, &root, start).starts_with(&modules)
+        });
         let mut targets = choose(&items, path, &key);
-        if inline || !targets.is_empty() {
+        if anchored || inline || !targets.is_empty() {
             targets.truncate(MAX_FOUND);
             return targets;
         }
     }
     Vec::new()
+}
+
+/// A named-field struct has no value constructor that a parameter pattern
+/// could name. A constant, a unit struct or an unknown import is not safe.
+pub fn imports_only_type(workspace: &mut Workspace, path: &Path, source: &Source, local: usize) -> bool {
+    let targets = imported(workspace, path, source, original(source, local));
+    let [one] = targets.as_slice() else { return false };
+    let Some(file) = workspace.source(&one.path) else { return false };
+    file.decls.iter().any(|d| d.at == one.at && d.what == What::Struct && file.text[d.whole.clone()].ends_with('}'))
 }
 
 /// Modules keep their members in one place. An impl can be elsewhere in
@@ -372,7 +420,8 @@ fn member_of(workspace: &mut Workspace, d: &Declared, target: &Found, ty: &Decl)
         return false;
     }
     let Some(source) = workspace.source(&d.file) else { return false };
-    let Some(block) = source.impls.iter().find(|i| i.whole.contains(&d.found.at.start)) else {
+    let around = source.impls.iter().filter(|i| i.whole.contains(&d.found.at.start));
+    let Some(block) = around.min_by_key(|i| i.whole.len()) else {
         return d.file == target.path && ty.whole.contains(&d.found.at.start);
     };
     let Some(at) = block.ty else { return false };

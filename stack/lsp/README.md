@@ -52,8 +52,14 @@ inside that item.
 Go to definition and hover follow `use a::B as C` from `C` to `B`, including
 in nested groups and blocks. For `use a::inner as named`, `named::read`
 looks for `read` in the imported module. An imported type can have an
-`impl` elsewhere in the crate, even under a different alias. An import
-with `as _` binds no name.
+`impl` elsewhere in the crate, even under a different alias. Paths that
+start with `crate`, `self` or `super` use the module where the import is
+written. An import with `as _` binds no name.
+
+A value can share a name with an imported type. For example, after
+`use a::Record as C`, `let handler = C` can refer to a function `C` while
+`let x: C` still names the type. A local rename is refused if the same
+spelling could also refer to the import in that function.
 
 ## Rename
 

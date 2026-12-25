@@ -469,6 +469,7 @@ fn a_local_rename_cannot_change_an_imported_type() {
 fn a_function_can_have_the_name_of_an_imported_type() {
     let head = "mod a { pub struct B {} }\nuse a::B as C;\nfn C() {}";
     assert_eq!(line_of(&format!("{head}\nfn f(_: &C) {{ <|>C(); }}")), 3);
+    assert_eq!(line_of(&format!("{head}\nfn f() {{ let _ = (1, <|>C()); }}")), 3);
     let text = format!("{head}\nfn f(_: &<|>C) {{ C(); }}");
     assert_eq!(line_of(&text), 1);
     assert_eq!(used(&[("lib.rt", &text)]), ["lib.rt:2!", "lib.rt:4"]);
@@ -540,6 +541,89 @@ fn a_nested_block_has_imports_of_its_own() {
             assert_eq!(line_of(&text), line, "{text}");
         }
     }
+}
+
+#[test]
+fn an_import_starts_at_the_module_it_names() {
+    let head = "struct P;\nmod a { pub struct P;\nmod b { pub struct P;";
+    for (from, line) in [("crate", 1), ("super::super", 1), ("super", 2), ("self", 3), ("crate::a", 2)] {
+        let text = format!("{head}\nuse {from}::P as Q; fn f(_: &<|>Q) {{}} }} }}");
+        assert_eq!(line_of(&text), line, "{from}");
+    }
+    let text = "mod other { pub struct P; } use super::P as Q; fn f(_: &<|>Q) {}";
+    let files = [("a/b.rt", text), ("a/mod.rt", "pub struct P;"), ("lib.rt", "mod a; pub struct P;")];
+    let places = found(&files);
+    let [one] = places.as_slice() else { panic!("{places:?}") };
+    assert!(one.path.ends_with("a/mod.rt"));
+}
+
+#[test]
+fn a_module_in_a_function_does_not_hide_a_module_file() {
+    let text = "mod a; fn f() { mod a { pub struct B; } } use a::B as C; fn g(_: &<|>C) {}";
+    let places = found(&[("lib.rt", text), ("a.rt", "pub struct B;")]);
+    let [one] = places.as_slice() else { panic!("{places:?}") };
+    assert!(one.path.ends_with("a.rt"));
+}
+
+#[test]
+fn a_member_belongs_to_the_innermost_impl() {
+    let text = "mod a { pub struct P; } use a::P as P;\nstruct Outer;
+        impl Outer { fn f() { impl P { fn make() {} } } }
+        fn g() { P::<|>make(); }";
+    assert_eq!(line_of(text), 3);
+}
+
+#[test]
+fn repeated_references_through_an_alias_stay_with_its_import() {
+    let text = "mod a; mod b;
+        use a::P as C;
+        fn f() { C::<|>read(); C::read(); }
+        fn g() { use b::P as C; C::read(); }";
+    let part = "pub struct P; impl P { pub fn read() {} }";
+    let files = [("lib.rt", text), ("a.rt", part), ("b.rt", part)];
+    assert_eq!(used(&files), ["a.rt:1!", "lib.rt:3", "lib.rt:3"]);
+}
+
+#[test]
+fn a_value_item_can_be_used_without_calling_it() {
+    for value in ["fn C() {}", "const C: u8 = 1;", "static C: u8 = 1;"] {
+        let head = format!("mod a {{ pub struct B {{}} }}\nuse a::B as C;\n{value}");
+        assert_eq!(line_of(&format!("{head}\nfn f() {{ let handler = <|>C; }}")), 3);
+        assert_eq!(line_of(&format!("{head}\nfn f() {{ pass(<|>C); }}")), 3);
+        assert_eq!(line_of(&format!("{head}\nfn f() {{ let _ = <|>C {{}}; }}")), 1);
+        assert_eq!(line_of(&format!("{head}\nfn f() {{ let _ = <|>C::make(); }}")), 1);
+        assert_eq!(line_of(&format!("{head}\ntype T = <|>C;")), 1);
+        let text = format!("{head}\nfn f(_: &<|>C) {{ let handler = C; }}");
+        assert_eq!(used(&[("lib.rt", &text)]), ["lib.rt:2!", "lib.rt:4"]);
+    }
+}
+
+#[test]
+fn a_raw_identifier_does_not_start_an_import() {
+    assert_eq!(line_of("fn r#use() {\n let x = 1;\n <|>x; }"), 2);
+}
+
+#[test]
+fn a_parameter_can_share_the_name_of_an_imported_type() {
+    let head = "mod a { pub struct Record {} }\nuse a::Record as C;";
+    let text = format!("{head}\nfn f(<|>C: u8) {{\n C; }}");
+    let files = [("lib.rt", text.as_str())];
+    assert_eq!(used(&files), ["lib.rt:3!", "lib.rt:4"]);
+    assert_eq!(renamed(&files, "n").unwrap(), [format!("{head}\nfn f(n: u8) {{\n n; }}")]);
+    let later = "mod a; fn f(C: u8) { let n = <|>C; } use a::Record as C;";
+    let result = renamed(&[("lib.rt", later), ("a.rt", "pub struct Record {}")], "value").unwrap();
+    assert_eq!(result[0], "mod a; fn f(value: u8) { let n = value; } use a::Record as C;");
+    let text = format!("{head}\nfn f(C: u8) {{ let _: (C,); <|>C; }}");
+    assert_eq!(line_of(&text), 3);
+    assert!(renamed(&[("lib.rt", &text)], "n").is_err());
+    let text = format!("{head}\nfn f(C: u8) {{ let _: (<|>C,); C; }}");
+    assert_eq!(line_of(&text), 1);
+    let text = format!("{head}\nfn f(<|>C: u8) {{ let _ = C {{}}; C; }}");
+    assert!(renamed(&[("lib.rt", &text)], "n").is_err());
+    let text = format!("{head}\nfn f(<|>C: u8) {{ C; #[allow(C)] fn inner() {{}} }}");
+    assert!(renamed(&[("lib.rt", &text)], "n").is_err());
+    let pattern = "mod a { pub const N: u8 = 1; } use a::N as C; fn f(<|>C: u8) { C; }";
+    assert!(renamed(&[("lib.rt", pattern)], "n").is_err());
 }
 
 #[test]
