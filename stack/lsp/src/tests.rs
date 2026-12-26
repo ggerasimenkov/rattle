@@ -120,13 +120,44 @@ fn columns_count_utf_16_units() {
 
 #[test]
 fn a_uri_and_its_path_give_each_other() {
-    let path = Path::new("/a b/ü%.rt");
-    assert_eq!(uri_of(path).unwrap(), "file:///a%20b/%C3%BC%25.rt");
-    assert_eq!(path_of("file:///a%20b/%C3%BC%25.rt").unwrap(), path);
-    assert_eq!(path_of("file://localhost/a/./b/../c").unwrap(), Path::new("/a/c"));
+    let round_trip = |path: &str, uri: &str| {
+        assert_eq!(uri_of(Path::new(path)).unwrap(), uri);
+        assert_eq!(path_of(uri).unwrap(), Path::new(path));
+    };
+    if cfg!(windows) {
+        round_trip(r"C:\a b\ü%.rt", "file:///C:/a%20b/%C3%BC%25.rt");
+        assert_eq!(path_of("file://localhost/C:/a/./b/../c").unwrap(), Path::new(r"C:\a\c"));
+    } else {
+        round_trip("/a b/ü%.rt", "file:///a%20b/%C3%BC%25.rt");
+        round_trip(r"/C:/a\b.rt", "file:///C%3A/a%5Cb.rt");
+        assert_eq!(path_of("file://localhost/a/./b/../c").unwrap(), Path::new("/a/c"));
+    }
     for bad in ["http://a/b", "file://host/a", "file:///%2", "file:///%+1", "file:///%FF", "untitled:1"] {
         assert_eq!(path_of(bad), None, "{bad}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_uri_always_names_an_absolute_path() {
+    for uri in ["file:///D:/foo/bar.rt", "file:///d%3A/foo/bar.rt"] {
+        let path = path_of(uri).unwrap();
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path, Path::new(r"D:\foo\bar.rt"));
+    }
+    assert_eq!(path_of("file:///C:/").unwrap(), Path::new(r"C:\"));
+    for bad in ["file:///foo", "file:///C:foo", "file:///1:/foo", "file:///C:/D:/foo"] {
+        assert_eq!(path_of(bad), None, "{bad}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_and_its_separators_are_visible_in_a_file_uri() {
+    for path in [r"C:\foo\bar.rt", "C:/foo/bar.rt", r"\\?\C:\foo\bar.rt"] {
+        assert_eq!(uri_of(Path::new(path)).unwrap(), "file:///C:/foo/bar.rt");
+    }
+    assert_eq!(uri_of(Path::new(r"C:foo")), None);
 }
 
 #[test]
