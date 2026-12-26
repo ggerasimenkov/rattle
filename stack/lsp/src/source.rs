@@ -290,13 +290,14 @@ impl Source {
 
     /// Not the braces of a block, as in `if a { x }`.
     pub fn in_fields(&self, token: usize) -> bool {
-        // The comma in `|x, y: T|` belongs to the closure, even in a literal.
-        if self.closure_params.iter().any(|args| args.contains(&token)) {
-            return false;
-        }
         let Some(open) = self.opening(token).filter(|&open| self.is(open, "{")) else {
             return false;
         };
+        // The comma in `|x, y: T|` belongs to the closure, even in a literal.
+        // Braces inside the parameters, as in `|P { x }: P|`, still hold fields.
+        if self.closure_params.iter().any(|args| args.contains(&token) && !args.contains(&open)) {
+            return false;
+        }
         let of = open.checked_sub(1).and_then(|before| self.word(before));
         of.is_some_and(|of| of.starts_with(char::is_uppercase)) || (open > 0 && self.is(open - 1, ">"))
     }

@@ -721,6 +721,18 @@ fn the_value_of_a_field_or_an_argument_can_hide_an_import() {
 }
 
 #[test]
+fn a_closure_pattern_can_name_a_field_and_a_variable_at_once() {
+    for text in [
+        "struct P { <|>x: u8 } fn f() { let c = |P { x }: P| x; }",
+        "struct P { x: u8 } fn f() { let c = |P { <|>x }: P| x; }",
+        "struct P { x: u8 } fn f() { let c = |P { x }: P| <|>x; }",
+    ] {
+        let error = renamed(&[("lib.rt", text)], "yy").expect_err(text);
+        assert!(error.contains("a field's name"), "{text}: {error}");
+    }
+}
+
+#[test]
 fn a_parameter_rename_leaves_types_in_closures_and_calls_alone() {
     let head = "mod a { pub struct Record {} }\nuse a::Record as cfg;\nstruct P {}";
     for expr in ["let _ = |x: u8, y: <|>cfg| x", "P { x: |a, b: <|>cfg| a }", "g(h::<dyn Trait<Item = <|>cfg>>())"] {
