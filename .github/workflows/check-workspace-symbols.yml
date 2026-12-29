@@ -1,0 +1,119 @@
+name: Windows workspace symbol validation
+on:
+  push:
+    branches: [verify-lsp-windows-8ffcf6cfd]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8ffcf6cfd744426be447cf04e0944f3d6eaf752d
+          persist-credentials: false
+          sparse-checkout: |
+            stack/foreign
+            stack/json
+            stack/lsp
+      - name: Test Windows URIs, workspace boundaries, junctions and unsaved buffers
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess as sp
+          import os, json, tempfile
+
+          # Run in the source checkout. Rustc reads the Rust dialect in a temporary directory.
+          def run(*cmd):
+              print(*cmd, flush=True)
+              sp.run(cmd, check=True)
+
+          def build(work):
+              args = ['rustc','--edition=2024', '-Dwarnings', '-L', str(work)]
+              for name in ['json', 'foreign', 'lsp']:
+                  dest = work / name / 'src'
+                  for src in Path('stack',name,'src').rglob('*'):
+                      if not src.is_file(): continue
+                      out = dest / src.relative_to(Path('stack',name,'src'))
+                      out.parent.mkdir(parents=True,exist_ok=True)
+                      out.write_bytes(src.read_bytes())
+                      if src.suffix == '.rt':
+                          txt = ''.join(l for l in src.read_text('utf-8').splitlines(True) if l.strip() not in ('#![dialect(Rust)]','#![conditional]'))
+                          out.with_suffix('.rs').write_text(txt,encoding='utf-8',newline='\n')
+                  lib = work / ('lib'+name+'.rlib')
+                  run(*args, '--crate-type=lib','--crate-name',name,dest/'lib.rs','-o',lib)
+                  if name == 'lsp':
+                      run(*args, '--test','--crate-name',name,dest/'lib.rs','-o',work/'suite.exe')
+                  args.extend(['--extern',name+'='+str(lib)])
+              run(*args,'--crate-name','server',dest/'main.rs','-o',work/'server.exe')
+
+          def search(server, cwd, folder, uri, key):
+              params = {'rootUri':uri} if key=='rootUri' else {'workspaceFolders':[{'name':'project','uri':uri}]}
+              with sp.Popen([server], cwd=cwd, stdin=sp.PIPE,stdout=sp.PIPE) as p:
+                  serial=0
+                  def ask(method,params,notify=False):
+                      nonlocal serial
+                      serial+=1
+                      q=dict(jsonrpc='2.0',method=method,params=params)
+                      if not notify:q['id']=serial
+                      b=json.dumps(q).encode()
+                      p.stdin.write(b"Content-Length: %d\r\n\r\n"%len(b)+b)
+                      p.stdin.flush()
+                      if notify:return
+                      while True:
+                          line=p.stdout.readline()
+                          assert line,p.poll()
+                          size=int(line.split(b":")[1])
+                          while p.stdout.readline()!=b'\r\n':pass
+                          value=json.loads(p.stdout.read(size))
+                          if value.get("id")==serial:return value['result']
+                  try:
+                      ask('initialize',dict(capabilities={},**params))
+                      ask('initialized',{},True)
+                      def hits(name):
+                          result=ask('workspace/symbol',{'query':''})
+                          actual=[(r['name'],r['location']['uri'].lower()) for r in result]
+                          print(key,uri,actual,flush=True)
+                          assert actual==[(name,folder.as_uri().lower())],actual
+                      hits('selected')
+                      doc=dict(uri=folder.as_uri(),languageId='rattle',version=1,text='fn unsaved() {}')
+                      ask('textDocument/didOpen',dict(textDocument=doc),True)
+                      hits('unsaved')
+                      ask('textDocument/didClose',dict(textDocument={'uri':folder.as_uri()}),True)
+                      hits('selected')
+                      ask('shutdown',{}); ask('exit',{},True)
+                      assert p.wait(timeout=10)==0
+                  finally:
+                      if p.poll() is None:p.kill()
+
+          def test(work):
+              root=work/'Demo ü #%'
+              root.mkdir()
+              project=root/'File 𝄞.rt'
+              project.write_text('fn selected() {}')
+              outside=work/'outside'
+              outside.mkdir()
+              (outside/'bad.rt').write_text('fn outside() {}')
+              other=outside / root.relative_to(root.anchor)
+              other.mkdir(parents=True)
+              (other/'bad.rt').write_text('fn drive_relative() {}')
+              junction=root/'link'
+              run('cmd','/c','mklink','/J',junction,outside)
+              try:
+                  for uri in [root.as_uri(),root.as_uri().replace(root.drive,root.drive[0]+'%3A'),root.as_uri().replace('file:///','file://localhost/')]:
+                      for key in ['rootUri','workspaceFolders']:
+                          search(work/'server.exe',outside,project,uri,key)
+              finally:
+                  junction.rmdir()
+
+          if __name__=='__main__':
+              assert os.name=='nt'
+              run('rustc','-V')
+              with tempfile.TemporaryDirectory() as tmp:
+                  work=Path(tmp).resolve()
+                  build(work)
+                  run(work/'suite.exe','a_uri_and','a_drive','workspace_symbols','workspace_search','shutdown_answers','a_search_checks_the_open_file')
+                  test(work)
