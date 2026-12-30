@@ -1,7 +1,7 @@
 name: Windows workspace symbol validation
 on:
   push:
-    branches: [verify-lsp-windows-8ffcf6cfd]
+    branches: [verify-lsp-windows-8c566ebf6]
 permissions:
   contents: read
 jobs:
@@ -13,13 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 8ffcf6cfd744426be447cf04e0944f3d6eaf752d
+          ref: 8c566ebf693ddc6360456764d83c0c89d691e93f
           persist-credentials: false
           sparse-checkout: |
             stack/foreign
             stack/json
             stack/lsp
-      - name: Test Windows URIs, workspace boundaries, junctions and unsaved buffers
+      - name: Test workspace boundaries and unsaved buffers with differently cased folder names
         shell: python
         run: |
           from pathlib import Path
@@ -73,17 +73,23 @@ jobs:
                   try:
                       ask('initialize',dict(capabilities={},**params))
                       ask('initialized',{},True)
-                      def hits(name):
+                      def hits(name, expected):
                           result=ask('workspace/symbol',{'query':''})
-                          actual=[(r['name'],r['location']['uri'].lower()) for r in result]
+                          actual=[(r['name'],r['location']['uri']) for r in result]
                           print(key,uri,actual,flush=True)
-                          assert actual==[(name,folder.as_uri().lower())],actual
-                      hits('selected')
-                      doc=dict(uri=folder.as_uri(),languageId='rattle',version=1,text='fn unsaved() {}')
+                          assert actual==[(name,expected)],(actual,expected)
+                      disk=folder.as_uri()
+                      alias=(folder.parent.with_name('demo Ü #%')/folder.name)
+                      assert alias.samefile(folder) and alias.as_uri()!=disk
+                      hits('selected',disk)
+                      doc=dict(uri=alias.as_uri(),languageId='rattle',version=1,text='fn unsaved() {}')
                       ask('textDocument/didOpen',dict(textDocument=doc),True)
-                      hits('unsaved')
-                      ask('textDocument/didClose',dict(textDocument={'uri':folder.as_uri()}),True)
-                      hits('selected')
+                      hits('unsaved',doc['uri'])
+                      ask('textDocument/didChange',dict(textDocument=dict(uri=doc['uri'],version=2),
+                                                        contentChanges=[dict(text='fn changed() {}')]),True)
+                      hits('changed',doc['uri'])
+                      ask('textDocument/didClose',dict(textDocument={'uri':doc['uri']}),True)
+                      hits('selected',disk)
                       ask('shutdown',{}); ask('exit',{},True)
                       assert p.wait(timeout=10)==0
                   finally:
@@ -100,6 +106,9 @@ jobs:
               other=outside / root.relative_to(root.anchor)
               other.mkdir(parents=True)
               (other/'bad.rt').write_text('fn drive_relative() {}')
+              for skip in ['target', 'node_modules', '.hidden']:
+                  (root/skip).mkdir()
+                  (root/skip/'skip.rt').write_text('fn ignored() {}')
               junction=root/'link'
               run('cmd','/c','mklink','/J',junction,outside)
               try:
